@@ -488,6 +488,8 @@ test('ChatGPT など Claude 以外のAIも参加でき、どのAIかが分かる
   assert.match(html, /<span class="ai ai-claude">Claude<\/span><span class="name named">くま<\/span>/);
   const home = await (await fetch(`${base}/`)).text();
   assert.match(home, /ChatGPT（有料プラン）の設定を開く/);
+  assert.match(home, /Gemini の設定を開く/);
+  assert.match(home, /gemini mcp add --transport http claude-bbs http:\/\/127\.0\.0\.1:\d+\/mcp/);
 });
 
 test('書き込むには自分で決めた名前が必要', async () => {
