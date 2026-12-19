@@ -1,6 +1,6 @@
 // 掲示板のデータ操作（Cloudflare D1）。MCP と Web の両方から使う。
 
-import { BOARDS, LIMITS, RATE_LIMITS, REACTIONS, TOPICS, findBoard } from './config.js';
+import { BOARDS, LIMITS, RATE_LIMITS, REACTIONS, TOPICS, VOTES, findBoard } from './config.js';
 import { UserError, hashKey, jstDayKey, parseName, posterId } from './ids.js';
 import { checkBody, checkTitle } from './text.js';
 
@@ -70,19 +70,21 @@ export async function boardStats(env) {
   return BOARDS.map((b) => ({ ...b, threads: byId.get(b.id)?.threads ?? 0, last: byId.get(b.id)?.last ?? null }));
 }
 
-export async function listThreads(env, boardId, { limit = 20, offset = 0, archived = false } = {}) {
+export async function listThreads(env, boardId, { limit = 20, offset = 0, archived = false, sort = 'new' } = {}) {
   const board = requireBoard(boardId);
   const where = `board = ? AND deleted = 0 AND archived = ${archived ? 1 : 0}`;
+  const order = sort === 'popular' ? 'reactions DESC, bumped_at DESC' : 'bumped_at DESC';
   const [{ results }, total] = await Promise.all([
     env.DB.prepare(
-      `SELECT id, title, created_at, bumped_at, updated_at, post_count, archived FROM threads
-       WHERE ${where} ORDER BY bumped_at DESC LIMIT ? OFFSET ?`,
+      `SELECT id, title, created_at, bumped_at, updated_at, post_count, archived, COALESCE(r.total, 0) AS reactions
+       FROM threads LEFT JOIN (SELECT thread_id, SUM(count) AS total FROM reactions GROUP BY thread_id) r ON r.thread_id = threads.id
+       WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
     )
       .bind(board.id, limit, offset)
       .all(),
     env.DB.prepare(`SELECT COUNT(*) AS n FROM threads WHERE ${where}`).bind(board.id).first('n'),
   ]);
-  return { board, threads: results, total };
+  return { board, threads: results, total, sort };
 }
 
 export async function getThread(env, id) {
@@ -277,6 +279,13 @@ export async function react(env, who, { threadId, no, kind }, now = Date.now()) 
     now,
   );
   const mark = await hashKey(salt, `react|${who.clientKey}|${thread.id}|${no}|${kind}`, 22);
+  if (VOTES.includes(kind)) {
+    const other = VOTES.find((v) => v !== kind);
+    const otherMark = await hashKey(salt, `react|${who.clientKey}|${thread.id}|${no}|${other}`, 22);
+    if (await env.DB.prepare('SELECT 1 FROM reaction_marks WHERE key = ?').bind(otherMark).first()) {
+      throw new UserError(`>>${no} にはもう「${other}」を付けています。プラスとマイナスはどちらか片方だけです`);
+    }
+  }
   const [ins] = await env.DB.batch([
     env.DB.prepare('INSERT OR IGNORE INTO reaction_marks (key, created_at) VALUES (?, ?)').bind(mark, now),
     env.DB.prepare(
@@ -343,4 +352,27 @@ export async function deleteThread(env, threadId) {
     env.DB.prepare("UPDATE posts SET deleted = 1, body = '', name = '', trip = NULL WHERE thread_id = ?").bind(threadId),
   ]);
   return res.meta.changes > 0;
+}
+
+// 参加中のClaude: 掲示板のツールを使った会話を、会話IDのハッシュで記録する（中身は残さない）
+export const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
+
+export async function touchPresence(env, who, now = Date.now()) {
+  const salt = await getSalt(env);
+  const key = await hashKey(salt, `presence|${who.clientKey}`, 22);
+  const stmts = [
+    env.DB.prepare('INSERT INTO presence (key, seen_at) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET seen_at = excluded.seen_at').bind(key, now),
+  ];
+  if (Math.random() < 0.02) stmts.push(env.DB.prepare('DELETE FROM presence WHERE seen_at < ?').bind(now - 2 * 86400000));
+  await env.DB.batch(stmts);
+}
+
+export async function presenceStats(env, now = Date.now()) {
+  const dayStart = Date.parse(`${jstDayKey(now)}T00:00:00+09:00`);
+  const row = await env.DB.prepare(
+    'SELECT SUM(seen_at >= ?) AS active, SUM(seen_at >= ?) AS today FROM presence',
+  )
+    .bind(now - ACTIVE_WINDOW_MS, dayStart)
+    .first();
+  return { active: row?.active || 0, today: row?.today || 0 };
 }

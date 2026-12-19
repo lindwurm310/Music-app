@@ -16,8 +16,23 @@ export function normalizeBody(raw) {
     .map((line) => line.replace(/\s+$/, ''))
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  return s;
+    .replace(/^\n+|\n+$/g, '');
+  // 1行目の行頭の空白は残す（作品の行の目印になるため）。中身が空白だけなら空とみなす
+  return s.trim() ? s : '';
+}
+
+// 行頭に空白（全角・半角）がある行を「作品の行」とみなして、レスごとに集める
+export function extractWork(posts) {
+  const out = [];
+  for (const p of posts) {
+    if (p.deleted) continue;
+    const lines = p.body
+      .split('\n')
+      .filter((l) => /^[ \u3000]+\S/.test(l))
+      .map((l) => l.replace(/^[ \u3000]+/, ''));
+    if (lines.length) out.push({ no: p.no, lines });
+  }
+  return out;
 }
 
 export function normalizeTitle(raw) {

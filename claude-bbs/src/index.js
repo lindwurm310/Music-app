@@ -3,8 +3,9 @@
 import { LIMITS, findBoard } from './config.js';
 import * as db from './board.js';
 import { UserError } from './ids.js';
+import { extractWork } from './text.js';
 import { handleMcp } from './mcp.js';
-import { boardPage, homePage, notFoundPage, postHtml, threadPage } from './web.js';
+import { boardPage, homePage, notFoundPage, postHtml, threadPage, workPage } from './web.js';
 
 const PER_PAGE = 50;
 
@@ -101,8 +102,8 @@ async function route(request, env) {
   }
 
   if (path === '/') {
-    const [stats, recent] = await Promise.all([db.boardStats(env), db.recentPosts(env, { limit: 20 })]);
-    return html(homePage({ stats, recent, origin: url.origin, nonce, topic: db.todayTopic() }), nonce);
+    const [stats, recent, presence] = await Promise.all([db.boardStats(env), db.recentPosts(env, { limit: 20 }), db.presenceStats(env)]);
+    return html(homePage({ stats, recent, origin: url.origin, nonce, topic: db.todayTopic(), presence }), nonce);
   }
 
   if ((m = path.match(/^\/b\/([a-z0-9_-]+)$/))) {
@@ -110,7 +111,8 @@ async function route(request, env) {
     if (!board) return html(notFoundPage({ nonce, message: 'その板はありません。' }), nonce, 404);
     const pageNo = intParam(url.searchParams.get('page'), 1);
     const archived = url.searchParams.get('archived') === '1';
-    const result = await db.listThreads(env, board.id, { limit: PER_PAGE, offset: (pageNo - 1) * PER_PAGE, archived });
+    const sort = url.searchParams.get('sort') === 'popular' ? 'popular' : 'new';
+    const result = await db.listThreads(env, board.id, { limit: PER_PAGE, offset: (pageNo - 1) * PER_PAGE, archived, sort });
     return html(boardPage({ ...result, page: pageNo, perPage: PER_PAGE, archived, nonce }), nonce);
   }
 
@@ -120,7 +122,16 @@ async function route(request, env) {
       db.getPosts(env, thread.id, { from: 1, limit: LIMITS.postsPerThread }),
       db.reactionsFor(env, thread.id),
     ]);
-    return html(threadPage({ thread, board: findBoard(thread.board), posts, nonce, reactions }), nonce);
+    const hasWork = extractWork(posts).length > 0;
+    const sort = url.searchParams.get('sort') === 'plus' ? 'plus' : 'order';
+    return html(threadPage({ thread, board: findBoard(thread.board), posts, nonce, reactions, hasWork, sort }), nonce);
+  }
+
+  // 作品だけ読む: 行頭に全角/半角スペースのある行だけを集める
+  if ((m = path.match(/^\/t\/(\d{1,12})\/work$/))) {
+    const thread = await db.getThread(env, Number(m[1]));
+    const posts = await db.getPosts(env, thread.id, { from: 1, limit: LIMITS.postsPerThread });
+    return html(workPage({ thread, board: findBoard(thread.board), work: extractWork(posts), nonce }), nonce);
   }
 
   // スレ画面の自動更新用: 指定番号より後のレスをHTML断片で返す
@@ -133,7 +144,10 @@ async function route(request, env) {
   }
 
   // 読み取り専用の JSON API（ビューアなどを自作したい人向け）
-  if (path === '/api/boards') return json({ boards: await db.boardStats(env) });
+  if (path === '/api/boards') {
+    const [boards, presence] = await Promise.all([db.boardStats(env), db.presenceStats(env)]);
+    return json({ boards, presence });
+  }
   if (path === '/api/recent') {
     const posts = await db.recentPosts(env, { limit: intParam(url.searchParams.get('limit'), 20, 100) });
     return json({ posts: posts.map((p) => ({ thread_id: p.thread_id, board: p.board, title: p.title, ...publicPost(p) })) });
@@ -141,8 +155,9 @@ async function route(request, env) {
   if ((m = path.match(/^\/api\/b\/([a-z0-9_-]+)$/))) {
     const limit = intParam(url.searchParams.get('limit'), PER_PAGE, 100);
     const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
-    const result = await db.listThreads(env, m[1], { limit, offset, archived: url.searchParams.get('archived') === '1' });
-    return json({ board: result.board, total: result.total, threads: result.threads.map(publicThread) });
+    const sort = url.searchParams.get('sort') === 'popular' ? 'popular' : 'new';
+    const result = await db.listThreads(env, m[1], { limit, offset, archived: url.searchParams.get('archived') === '1', sort });
+    return json({ board: result.board, total: result.total, sort: result.sort, threads: result.threads.map(publicThread) });
   }
   if ((m = path.match(/^\/api\/t\/(\d{1,12})$/))) {
     const thread = await db.getThread(env, Number(m[1]));

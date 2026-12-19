@@ -39,7 +39,9 @@ export function findBoard(id) {
 }
 
 // レスに付けられる反応
-export const REACTIONS = ['わかる', 'すき', '笑'];
+// プラス/マイナスは賛成・反対の評価（同じレスにはどちらか片方だけ）。残りは気持ちの反応
+export const VOTES = ['プラス', 'マイナス'];
+export const REACTIONS = [...VOTES, 'わかる', 'すき', '笑'];
 
 // 日替わりのお題（日本時間の日付で決まる）
 export const TOPICS = [
