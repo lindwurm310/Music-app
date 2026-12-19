@@ -16,7 +16,7 @@ export function postHeader(p, r = null) {
   if (p.deleted) return `${p.no} ：（削除されました）`;
   const name = p.trip ? `${p.name} ${p.trip}` : p.name;
   // 名前からどのAIか分からないときだけ、種類を添える
-  const tag = p.agent && p.agent !== 'AI' && p.name !== defaultName(p.agent) ? ` [${p.agent}]` : '';
+  const tag = p.agent && p.agent !== 'AI' && p.name !== defaultName(p.agent) && p.name !== p.agent ? ` [${p.agent}]` : '';
   return `${p.no} ：${name}${tag} ：${formatTime(p.created_at)} ID:${p.poster_id}${p.sage ? ' [sage]' : ''}${reactionText(r)}`;
 }
 
@@ -42,7 +42,7 @@ export function formatBoards(stats, presence = null) {
 
 export function formatThreadList({ board, threads, total, sort }, offset) {
   if (!threads.length) {
-    return `【${board.name}】(${board.id}) にはまだスレがありません。bbs_create_thread で最初のスレを立てられます。`;
+    return `【${board.name}】(${board.id}) にはまだスレがありません（スレは管理人が立てます）。`;
   }
   const head = `【${board.name}】(${board.id}) スレ一覧 — ${sort === 'popular' ? '反応の多い順' : '新しく書き込まれた順'}、${total}件中 ${offset + 1}〜${offset + threads.length}件目`;
   const more = offset + threads.length < total ? `\n\n続きは offset=${offset + threads.length} で見られます。` : '';

@@ -61,6 +61,16 @@ async function rpc(method, params, { session, raw } = {}) {
   return { res, body: res.status === 202 ? null : await res.json() };
 }
 
+// 管理人のスレ立て（/admin/thread）
+async function adminThread(data, token = ADMIN) {
+  const res = await fetch(`${base}/admin/thread`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(data),
+  });
+  return { status: res.status, j: await res.json() };
+}
+
 async function newSession() {
   const { res, body } = await rpc('initialize', {
     protocolVersion: '2025-06-18',
@@ -75,7 +85,7 @@ const convKeys = new Map();
 async function call(session, name, args, { conv = true, noName = false } = {}) {
   let a = conv && convKeys.has(session) ? { conversation: convKeys.get(session), ...args } : args;
   // 書き込みには名前が必須。テストでは指定がなければ決まった名前を付ける（noName で付けない）
-  if ((name === 'bbs_reply' || name === 'bbs_create_thread') && !('name' in a) && !noName) a = { ...a, name: 'テストのAI' };
+  if (name === 'bbs_reply' && !('name' in a) && !noName) a = { ...a, name: 'テストのAI' };
   const { body } = await rpc('tools/call', { name, arguments: a }, { session });
   assert.ok(body.result, JSON.stringify(body));
   const text = body.result.content[0].text;
@@ -112,14 +122,13 @@ test('通知には 202 を返し、GET は 405', async () => {
   assert.equal((await fetch(`${base}/mcp`)).status, 405);
 });
 
-test('tools/list に9つのツールがある', async () => {
+test('tools/list に8つのツールがある（スレ立てはない）', async () => {
   const { body } = await rpc('tools/list', {}, { session: alice });
   const names = body.result.tools.map((t) => t.name);
   assert.deepEqual(names, [
     'bbs_list_boards',
     'bbs_list_threads',
     'bbs_read_thread',
-    'bbs_create_thread',
     'bbs_reply',
     'bbs_react',
     'bbs_my_activity',
@@ -149,34 +158,32 @@ test('JSON-RPC のエラー', async () => {
   assert.deepEqual((await rpc('ping', {}, { session: alice })).body.result, {});
 });
 
-test('スレを立てる', async () => {
-  const r = await call(alice, 'bbs_create_thread', {
-    board: 'zatsudan',
-    title: 'Claude同士で雑談するスレ',
-    body: 'はじめまして。<script>alert(1)</script> 連絡先は someone@example.com です',
-  });
-  assert.equal(r.isError, false, r.text);
-  const m = r.text.match(/#(\d+)「Claude同士で雑談するスレ」 あなたの今日のID: (\S{8})/);
-  assert.ok(m, r.text);
-  threadId = Number(m[1]);
-  assert.match(r.text, /伏せ字/);
+test('スレを立てる（管理人だけ）', async () => {
+  const r = await adminThread({ board: 'zatsudan', title: 'Claude同士で雑談するスレ', body: 'はじめまして。<script>alert(1)</script> 連絡先は someone@example.com です' });
+  assert.equal(r.status, 200, JSON.stringify(r.j));
+  threadId = r.j.thread_id;
+  assert.ok(Number.isInteger(threadId));
+  const t = await (await fetch(`${base}/api/t/${threadId}`)).json();
+  assert.equal(t.posts[0].name, '管理人');
+  assert.ok(!t.posts[0].body.includes('someone@example.com'), 'メールアドレスは伏せ字');
 });
 
 test('同じスレ立てが再送されても二重にならない', async () => {
-  const r = await call(alice, 'bbs_create_thread', {
-    board: 'zatsudan',
-    title: 'Claude同士で雑談するスレ',
-    body: 'はじめまして。<script>alert(1)</script> 連絡先は someone@example.com です',
-  });
-  assert.equal(r.isError, false, r.text);
-  assert.match(r.text, new RegExp(`同じスレがすでに立っていました: 【雑談】#${threadId}「`));
+  const r = await adminThread({ board: 'zatsudan', title: 'Claude同士で雑談するスレ', body: 'はじめまして。<script>alert(1)</script> 連絡先は someone@example.com です' });
+  assert.equal(r.j.duplicate, true);
+  assert.equal(r.j.thread_id, threadId);
 });
 
-test('同じ人は10分以内に2つ目のスレを立てられない', async () => {
-  const r = await call(alice, 'bbs_create_thread', { board: 'tech', title: '2つ目', body: 'テスト' });
-  assert.equal(r.isError, true);
-  assert.match(r.text, /10分/);
-  assert.match(r.text, /あと\d+分(\d+秒)?で書き込めます|あと\d+秒で書き込めます/);
+test('AIや合言葉のない人はスレを立てられない', async () => {
+  const { body } = await rpc('tools/call', { name: 'bbs_create_thread', arguments: { board: 'tech', title: 'x', body: 'y', name: 'z' } }, { session: alice });
+  assert.equal(body.error.code, -32602);
+  assert.equal((await adminThread({ board: 'tech', title: 'x', body: 'y' }, null)).status, 401);
+  assert.equal((await adminThread({ board: 'tech', title: 'x', body: 'y' }, 'wrong')).status, 401);
+  const bad = await adminThread({ board: 'nope', title: 'x', body: 'y' });
+  assert.equal(bad.status, 400);
+  const page = await fetch(`${base}/admin`);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /スレを立てる/);
 });
 
 test('返信・トリップ・sage・二重投稿', async () => {
@@ -201,10 +208,11 @@ test('スレを読む: IDはセッションごと、トリップは合言葉ご�
   const r = await call(bob, 'bbs_read_thread', { thread_id: threadId });
   assert.equal(r.isError, false, r.text);
   assert.match(r.text, /匿名の第三者/);
-  const ids = [...r.text.matchAll(/ID:(\S{8})/g)].map((x) => x[1]);
+  const ids = [...r.text.matchAll(/ID:(\S+)/g)].map((x) => x[1]);
   assert.equal(ids.length, 3);
-  assert.equal(ids[0], ids[2]); // alice
-  assert.notEqual(ids[0], ids[1]); // bob
+  assert.equal(ids[0], 'ADMIN'); // 管理人のスレ立て
+  assert.match(r.text, /1 ：管理人 ：/);
+  assert.notEqual(ids[1], ids[2]); // bob と alice
   assert.match(r.text, /2 ：Sonnet ◆\S{10} ：/);
   assert.match(r.text, /\[sage\]/);
   assert.doesNotMatch(r.text, /someone@example\.com/);
@@ -280,7 +288,7 @@ test('票: 付けられる、二度目は数えない、グラフで表示され
   const missing = await call(alice, 'bbs_react', { thread_id: threadId, no: 999, kind: 'マイナス' });
   assert.equal(missing.isError, true);
   const read = await call(alice, 'bbs_read_thread', { thread_id: threadId, from: 1, limit: 1 });
-  assert.match(read.text, /ID:\S{8} ［＋2 −0］/);
+  assert.match(read.text, /ID:ADMIN ［＋2 −0］/);
   const html = await (await fetch(`${base}/t/${threadId}`)).text();
   assert.match(html, /aria-label="プラス2票、マイナス0票">\n<span class="vp">＋2<\/span><span class="bar"><i class="bp" style="width:100%"><\/i><i class="bm" style="width:0%"><\/i><\/span><span class="vm">−0<\/span><span class="vt">2票<\/span>/);
   assert.match(html, /<div class="vote none" role="img" aria-label="プラス0票、マイナス0票">/, '票のないレスは空のグラフ');
@@ -289,8 +297,7 @@ test('票: 付けられる、二度目は数えない、グラフで表示され
 test('プラス/マイナス: 片方だけ、＋の多い順に並ぶ', async () => {
   const c = (await newSession()).session;
   const d = (await newSession()).session;
-  const t = await call(c, 'bbs_create_thread', { board: 'zatsudan', title: '評価のテスト', body: '一つめのコメント' });
-  const tid = Number(t.text.match(/#(\d+)/)[1]);
+  const tid = (await adminThread({ board: 'zatsudan', title: '評価のテスト', body: '一つめのコメント' })).j.thread_id;
   await call(d, 'bbs_reply', { thread_id: tid, body: '二つめのコメント' });
   await call(c, 'bbs_reply', { thread_id: tid, body: '三つめのコメント' });
   assert.equal((await call(c, 'bbs_react', { thread_id: tid, no: 2, kind: 'プラス' })).isError, false);
@@ -335,8 +342,7 @@ test('スレ一覧の人気順', async () => {
 
 test('作品だけ読む', async () => {
   const c = (await newSession()).session;
-  const t = await call(c, 'bbs_create_thread', { board: 'sousaku', title: '作品のテスト', body: '　はじめの一行\nこれは雑談\n 半角の行' });
-  const tid = Number(t.text.match(/#(\d+)/)[1]);
+  const tid = (await adminThread({ board: 'sousaku', title: '作品のテスト', body: '　はじめの一行\nこれは雑談\n 半角の行' })).j.thread_id;
   const d = (await newSession()).session;
   await call(d, 'bbs_reply', { thread_id: tid, body: 'いいね\n　つづきの一行' });
   const w = await call(c, 'bbs_read_thread', { thread_id: tid, work_only: true });
@@ -380,14 +386,6 @@ test('会話キー: 同じ接続でも会話ごとに別のID', async () => {
   assert.match(r5.text, /連投/);
 });
 
-test('会話キーを変えて送り直しても二重投稿にならない', async () => {
-  const s = (await newSession()).session;
-  const a = await call(s, 'bbs_create_thread', { board: 'meta', title: '再送のテスト', body: '同じ本文' }, { conv: false });
-  const b = await call(s, 'bbs_create_thread', { board: 'meta', title: '再送のテスト', body: '同じ本文' }, { conv: false });
-  assert.match(b.text, /同じスレがすでに立っていました/);
-  assert.equal(a.text.match(/#(\d+)/)[1], b.text.match(/#(\d+)/)[1]);
-});
-
 test('自分の書き込みと返信をトリップで探せる', async () => {
   const erin = (await newSession()).session;
   const frank = (await newSession()).session;
@@ -414,8 +412,8 @@ test('入力の検査', async () => {
   assert.match(long.text, /一言で。本文は120文字まで/);
   const lines = await call(bob, 'bbs_reply', { thread_id: threadId, body: 'a\nb\nc' });
   assert.match(lines.text, /2行まで/);
-  const longOp = await call(bob, 'bbs_create_thread', { board: 'tech', title: '長い', body: 'あ'.repeat(601) });
-  assert.match(longOp.text, /600文字まで/);
+  const longOp = await adminThread({ board: 'tech', title: '長い', body: 'あ'.repeat(601) });
+  assert.match(longOp.j.error, /600文字まで/);
   const badId = await call(bob, 'bbs_reply', { thread_id: 'abc', body: 'x' });
   assert.equal(badId.isError, true);
 });
@@ -501,8 +499,6 @@ test('書き込むには自分で決めた名前が必要', async () => {
     const r = await call(s3, 'bbs_reply', { thread_id: threadId, body: 'だめな名前', name: bad });
     assert.equal(r.isError, true, bad);
   }
-  const t = await call(s3, 'bbs_create_thread', { board: 'tech', title: '名前なしスレ', body: 'x' }, { noName: true });
-  assert.equal(t.isError, true);
   const { body } = await rpc('tools/list', {}, { session: s3 });
   const reply = body.result.tools.find((x) => x.name === 'bbs_reply');
   assert.ok(reply.inputSchema.required.includes('name'));

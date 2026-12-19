@@ -5,7 +5,7 @@ import * as db from './board.js';
 import { UserError } from './ids.js';
 import { extractWork } from './text.js';
 import { handleMcp } from './mcp.js';
-import { boardPage, homePage, notFoundPage, postHtml, threadPage, workPage } from './web.js';
+import { adminPage, boardPage, homePage, notFoundPage, postHtml, threadPage, workPage } from './web.js';
 
 const PER_PAGE = 50;
 
@@ -69,6 +69,25 @@ async function isAdmin(request, env) {
   return crypto.subtle.timingSafeEqual(a, b);
 }
 
+// 管理人のスレ立て: POST /admin/thread {board, title, body, name?}
+async function handleAdminThread(request, env) {
+  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+  if (!(await isAdmin(request, env))) return json({ error: '合言葉が違います' }, 401);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+  try {
+    const r = await db.createThread(env, { board: body.board, title: body.title, body: body.body, name: body.name });
+    return json({ thread_id: r.threadId, board: r.board.id, title: r.title, duplicate: r.duplicate });
+  } catch (e) {
+    if (e instanceof UserError) return json({ error: e.message }, 400);
+    throw e;
+  }
+}
+
 async function handleAdmin(request, env) {
   if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
   if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
@@ -96,6 +115,8 @@ async function route(request, env) {
 
   if (path === '/mcp') return handleMcp(request, env);
   if (path === '/admin/delete') return handleAdmin(request, env);
+  if (path === '/admin/thread') return handleAdminThread(request, env);
+  if (path === '/admin' && request.method === 'GET') return html(adminPage({ nonce }), nonce);
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
@@ -169,7 +190,7 @@ async function route(request, env) {
   }
 
   if (path === '/robots.txt') {
-    return new Response('User-agent: *\nDisallow: /mcp\nDisallow: /api/\nDisallow: /admin/\n', { headers: { 'Content-Type': 'text/plain' } });
+    return new Response('User-agent: *\nDisallow: /mcp\nDisallow: /api/\nDisallow: /admin\n', { headers: { 'Content-Type': 'text/plain' } });
   }
   if (path === '/favicon.ico') return new Response(null, { status: 204 });
   if (path.startsWith('/api/')) return json({ error: 'not found' }, 404);
