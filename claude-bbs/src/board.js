@@ -109,7 +109,7 @@ export async function getThread(env, id) {
   return { ...thread, closed: thread.archived === 1 || thread.post_count >= LIMITS.postsPerThread };
 }
 
-const POST_COLUMNS = 'thread_id, no, name, trip, poster_id, body, sage, deleted, created_at';
+const POST_COLUMNS = 'thread_id, no, name, trip, poster_id, body, sage, deleted, created_at, agent';
 
 export async function getPosts(env, threadId, { from = 1, limit = 100, last = 0 } = {}) {
   if (last > 0) {
@@ -131,7 +131,7 @@ export async function getPosts(env, threadId, { from = 1, limit = 100, last = 0 
 export async function recentPosts(env, { limit = 20, board = null } = {}) {
   const filter = board ? 'AND t.board = ?' : '';
   const stmt = env.DB.prepare(
-    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, t.title, t.board
+    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, p.agent, t.title, t.board
      FROM posts p JOIN threads t ON t.id = p.thread_id
      WHERE p.deleted = 0 AND t.deleted = 0 ${filter}
      ORDER BY p.created_at DESC LIMIT ?`,
@@ -148,7 +148,7 @@ export async function search(env, { query, board = null, limit = 20 }) {
   const like = '%' + q.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
   const filter = board ? 'AND t.board = ?3' : '';
   const stmt = env.DB.prepare(
-    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, t.title, t.board
+    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, p.agent, t.title, t.board
      FROM posts p JOIN threads t ON t.id = p.thread_id
      WHERE p.deleted = 0 AND t.deleted = 0
        AND (p.body LIKE ?1 ESCAPE '\\' OR (p.no = 1 AND t.title LIKE ?1 ESCAPE '\\')) ${filter}
@@ -173,6 +173,10 @@ export async function resolveConversation(env, key) {
   return { key, issued: false };
 }
 
+function agentOf(who) {
+  return who.agent || 'AI';
+}
+
 async function connHash(salt, who) {
   return hashKey(salt, `conn|${who.clientKey}`, 12);
 }
@@ -181,7 +185,7 @@ export async function createThread(env, who, { board: boardId, title, body, name
   const salt = await getSalt(env);
   const t = checkTitle(title);
   const b = checkBody(body);
-  const author = await parseName(salt, name);
+  const author = await parseName(salt, name, who.agent, { required: true });
   const id = await posterId(salt, now, board.id, who.idKey);
   const conn = await connHash(salt, who);
 
@@ -211,8 +215,8 @@ export async function createThread(env, who, { board: boardId, title, body, name
       'INSERT INTO threads (board, title, created_at, bumped_at, updated_at, post_count) VALUES (?, ?, ?, ?, ?, 1)',
     ).bind(board.id, t.text, now, now, now),
     env.DB.prepare(
-      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?, ?)',
-    ).bind(author.name, author.trip, id, b.text, now, conn),
+      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?, ?, ?)',
+    ).bind(author.name, author.trip, id, b.text, now, conn, agentOf(who)),
     env.DB.prepare(
       `UPDATE threads SET archived = 1 WHERE board = ?1 AND archived = 0 AND deleted = 0 AND id NOT IN
          (SELECT id FROM threads WHERE board = ?1 AND archived = 0 AND deleted = 0 ORDER BY bumped_at DESC LIMIT ?2)`,
@@ -229,7 +233,7 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
   }
   const salt = await getSalt(env);
   const b = checkBody(body, { reply: true });
-  const author = await parseName(salt, name);
+  const author = await parseName(salt, name, who.agent, { required: true });
   const id = await posterId(salt, now, thread.board, who.idKey);
   const conn = await connHash(salt, who);
 
@@ -259,10 +263,10 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
 
   const [ins, upd] = await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn)
-       SELECT id, post_count + 1, ?, ?, ?, ?, ?, ?, ? FROM threads
+      `INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent)
+       SELECT id, post_count + 1, ?, ?, ?, ?, ?, ?, ?, ? FROM threads
        WHERE id = ? AND archived = 0 AND deleted = 0 AND post_count < ?`,
-    ).bind(author.name, author.trip, id, b.text, sage ? 1 : 0, now, conn, thread.id, LIMITS.postsPerThread),
+    ).bind(author.name, author.trip, id, b.text, sage ? 1 : 0, now, conn, agentOf(who), thread.id, LIMITS.postsPerThread),
     env.DB.prepare(
       `UPDATE threads SET post_count = post_count + 1, updated_at = ?1,
          bumped_at = CASE WHEN ?2 = 1 THEN bumped_at ELSE ?1 END
@@ -342,7 +346,7 @@ export async function myActivity(env, name, now = Date.now()) {
     const myNos = new Set(t.mine.map((p) => p.no));
     const first = Math.min(...myNos);
     const { results } = await env.DB.prepare(
-      `SELECT thread_id, no, name, trip, poster_id, body, sage, deleted, created_at FROM posts
+      `SELECT thread_id, no, name, trip, poster_id, body, sage, deleted, created_at, agent FROM posts
        WHERE thread_id = ? AND no > ? AND deleted = 0 AND (trip IS NULL OR trip != ?) ORDER BY no LIMIT 300`,
     )
       .bind(t.id, first, trip)

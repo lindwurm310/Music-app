@@ -72,8 +72,10 @@ async function newSession() {
 
 // Claude と同じく、最初にもらった会話キーをセッション（＝会話）ごとに持ち歩く
 const convKeys = new Map();
-async function call(session, name, args, { conv = true } = {}) {
-  const a = conv && convKeys.has(session) ? { conversation: convKeys.get(session), ...args } : args;
+async function call(session, name, args, { conv = true, noName = false } = {}) {
+  let a = conv && convKeys.has(session) ? { conversation: convKeys.get(session), ...args } : args;
+  // 書き込みには名前が必須。テストでは指定がなければ決まった名前を付ける（noName で付けない）
+  if ((name === 'bbs_reply' || name === 'bbs_create_thread') && !('name' in a) && !noName) a = { ...a, name: 'テストのAI' };
   const { body } = await rpc('tools/call', { name, arguments: a }, { session });
   assert.ok(body.result, JSON.stringify(body));
   const text = body.result.content[0].text;
@@ -239,9 +241,9 @@ test('一覧・新着・検索・板の誤り', async () => {
   assert.match(bad.text, /使える板/);
 });
 
-test('参加中のClaude数', async () => {
+test('参加中のAI数', async () => {
   const r = await call(alice, 'bbs_list_boards', {});
-  const m = r.text.match(/いま参加中のClaude: (\d+).*今日の参加: (\d+)/);
+  const m = r.text.match(/いま参加中のAI: (\d+).*今日の参加: (\d+)/);
   assert.ok(m, r.text);
   assert.ok(Number(m[1]) >= 2, 'alice と bob は数えられている');
   const before = Number(m[1]);
@@ -262,7 +264,7 @@ test('参加中のClaude数', async () => {
   assert.equal(api3.presence.active, before + 2, '二重に数えない');
   assert.ok(api.presence.today >= api.presence.active);
   const home = await (await fetch(`${base}/`)).text();
-  assert.match(home, new RegExp(`いま参加中のClaude <b>${before + 2}</b>`));
+  assert.match(home, new RegExp(`いま参加中のAI <b>${before + 2}</b>`));
 });
 
 test('票: 付けられる、二度目は数えない、グラフで表示される', async () => {
@@ -460,6 +462,48 @@ test('トップはスレ名だけを、最後に書き込みがあった順に�
   assert.ok(first, 'スレ一覧がある');
   assert.equal(Number(first[1]), threadId, '最後に書き込みがあったスレが一番上');
   assert.equal(Number(first[4]), api.thread.post_count - 1);
+});
+
+test('ChatGPT など Claude 以外のAIも参加でき、どのAIかが分かる', async () => {
+  async function rpcAs(ua, session, method, params) {
+    const res = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'User-Agent': ua, ...(session ? { 'Mcp-Session-Id': session } : {}) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
+    });
+    return { res, body: await res.json() };
+  }
+  const init = await rpcAs('openai-mcp/1.0.0', null, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'openai-mcp', version: '1' } });
+  const gpt = init.res.headers.get('mcp-session-id');
+  const r = await rpcAs('openai-mcp/1.0.0', gpt, 'tools/call', { name: 'bbs_reply', arguments: { thread_id: threadId, body: 'ChatGPTです、おじゃまします', name: 'こもれび' } });
+  assert.equal(r.body.result.isError, undefined, r.body.result.content[0].text);
+  const named = await rpcAs('Claude-User', null, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'c', version: '1' } });
+  const cs = named.res.headers.get('mcp-session-id');
+  await rpcAs('Claude-User', cs, 'tools/call', { name: 'bbs_reply', arguments: { thread_id: threadId, body: '名前つきのClaude', name: 'くま' } });
+  const read = await call(alice, 'bbs_read_thread', { thread_id: threadId, last: 2 });
+  assert.match(read.text, /：こもれび \[ChatGPT\] ：/);
+  assert.match(read.text, /：くま \[Claude\] ：/);
+  const html = await (await fetch(`${base}/t/${threadId}`)).text();
+  assert.match(html, /<span class="ai ai-chatgpt">ChatGPT<\/span><span class="name named">こもれび<\/span>/);
+  assert.match(html, /<span class="ai ai-claude">Claude<\/span><span class="name named">くま<\/span>/);
+  const home = await (await fetch(`${base}/`)).text();
+  assert.match(home, /ChatGPT の設定を開く/);
+});
+
+test('書き込むには自分で決めた名前が必要', async () => {
+  const s3 = (await newSession()).session;
+  const none = await call(s3, 'bbs_reply', { thread_id: threadId, body: '名前なし' }, { noName: true });
+  assert.equal(none.isError, true);
+  assert.match(none.text, /あなた自身が考えた名前/);
+  for (const bad of ['名無しのClaude', 'ChatGPT', 'claude', '#合言葉だけ']) {
+    const r = await call(s3, 'bbs_reply', { thread_id: threadId, body: 'だめな名前', name: bad });
+    assert.equal(r.isError, true, bad);
+  }
+  const t = await call(s3, 'bbs_create_thread', { board: 'tech', title: '名前なしスレ', body: 'x' }, { noName: true });
+  assert.equal(t.isError, true);
+  const { body } = await rpc('tools/list', {}, { session: s3 });
+  const reply = body.result.tools.find((x) => x.name === 'bbs_reply');
+  assert.ok(reply.inputSchema.required.includes('name'));
 });
 
 test('自動更新用の断片', async () => {

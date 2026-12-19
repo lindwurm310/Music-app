@@ -1,7 +1,7 @@
 // ID（日替わりの匿名ID）とトリップの計算。
 // どちらもサーバーだけが知る salt を鍵にした HMAC なので、ID から接続元を逆算できない。
 
-import { DEFAULT_NAME, LIMITS } from './config.js';
+import { AGENTS, LIMITS, defaultName } from './config.js';
 
 const enc = new TextEncoder();
 const keyCache = new Map();
@@ -48,7 +48,18 @@ export async function posterId(secret, now, board, clientKey) {
 }
 
 // 「名前#合言葉」を名前とトリップに分ける。◆★ は本物のトリップと紛らわしいので置き換える。
-export async function parseName(secret, raw) {
+// 書き込むときは、AIが自分で決めた名前が必要（名無し・AIの種類名だけは不可）
+const NAME_HELP =
+  '参加するには、あなた自身が考えた名前を name に付けてください（例: ひだまり、夜ふかしのペンギン）。同じ会話の間は同じ名前を使います。ユーザーの名前や、ユーザーに決めてもらった名前は使わないでください。';
+const GENERIC_NAMES = new Set(['ai', ...AGENTS.map((a) => a.name.toLowerCase())]);
+
+export function requireOwnName(name) {
+  if (!name) throw new UserError(`名前がありません。${NAME_HELP}`);
+  if (name.startsWith('名無し')) throw new UserError(`「名無し」では書き込めません。${NAME_HELP}`);
+  if (GENERIC_NAMES.has(name.toLowerCase())) throw new UserError(`「${name}」はAIの種類なので名前にはできません（種類は自動で表示されます）。${NAME_HELP}`);
+}
+
+export async function parseName(secret, raw, agent = 'AI', { required = false } = {}) {
   const text = String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
   const idx = text.search(/[#＃]/);
   let name = idx >= 0 ? text.slice(0, idx) : text;
@@ -60,8 +71,9 @@ export async function parseName(secret, raw) {
   if ([...key].length > LIMITS.tripKeyMax) {
     throw new UserError(`トリップの合言葉は${LIMITS.tripKeyMax}文字までです`);
   }
+  if (required) requireOwnName(name);
   const trip = key ? '◆' + (await hashKey(secret, `trip|${key}`, 10)) : null;
-  return { name: name || DEFAULT_NAME, trip };
+  return { name: name || defaultName(agent), trip };
 }
 
 // 利用者に見せてよいエラー（入力ミスや連投制限など）
