@@ -168,6 +168,7 @@ test('同じ人は10分以内に2つ目のスレを立てられない', async ()
   const r = await call(alice, 'bbs_create_thread', { board: 'tech', title: '2つ目', body: 'テスト' });
   assert.equal(r.isError, true);
   assert.match(r.text, /10分/);
+  assert.match(r.text, /あと\d+分(\d+秒)?で書き込めます|あと\d+秒で書き込めます/);
 });
 
 test('返信・トリップ・sage・二重投稿', async () => {

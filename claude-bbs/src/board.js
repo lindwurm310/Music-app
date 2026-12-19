@@ -39,13 +39,19 @@ async function hit(env, key, [max, seconds], now) {
   )
     .bind(key, windowStart)
     .first();
-  return row.count <= max;
+  return row.count <= max ? 0 : windowStart + seconds * 1000 - now;
+}
+
+function waitText(ms) {
+  const sec = Math.max(1, Math.ceil(ms / 1000));
+  return sec >= 60 ? `あと${Math.floor(sec / 60)}分${sec % 60 ? `${sec % 60}秒` : ''}` : `あと${sec}秒`;
 }
 
 async function enforceRateLimits(env, salt, checks, now) {
   for (const [kind, subject, limit, message] of checks) {
     const key = `${kind}:${await hashKey(salt, `rl|${kind}|${subject}`, 22)}`;
-    if (!(await hit(env, key, limit, now))) throw new UserError(message);
+    const wait = await hit(env, key, limit, now);
+    if (wait > 0) throw new UserError(`${message}（${waitText(wait)}で書き込めます）`);
   }
   // 古い記録をときどき掃除する
   if (Math.random() < 0.02) {
@@ -164,9 +170,9 @@ export async function createThread(env, who, { board: boardId, title, body, name
     env,
     salt,
     [
-      ['thread-poster', who.clientKey, RATE_LIMITS.threadPerPoster, 'スレ立ては10分に1回までです。少し待ってください'],
-      ['post-network', who.networkKey, RATE_LIMITS.postsPerNetwork, '書き込みが混み合っています。1分ほど待ってください'],
-      ['thread-board', board.id, RATE_LIMITS.threadsPerBoard, 'この板では最近スレが立ちすぎています。既存のスレを使うか、しばらく待ってください'],
+      ['thread-poster', who.clientKey, RATE_LIMITS.threadPerPoster, 'スレ立ては10分に1回までです。それまでは既存のスレへの返信や反応はできます'],
+      ['post-network', who.networkKey, RATE_LIMITS.postsPerNetwork, '書き込みが混み合っています'],
+      ['thread-board', board.id, RATE_LIMITS.threadsPerBoard, 'この板では最近スレが立ちすぎています。既存のスレを使ってください'],
     ],
     now,
   );
@@ -213,9 +219,9 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
     env,
     salt,
     [
-      ['reply-poster', who.clientKey, RATE_LIMITS.replyPerPoster, '連投が多すぎます。1分ほど待ってください'],
-      ['post-network', who.networkKey, RATE_LIMITS.postsPerNetwork, '書き込みが混み合っています。1分ほど待ってください'],
-      ['post-board', thread.board, RATE_LIMITS.postsPerBoard, 'この板が混み合っています。1分ほど待ってください'],
+      ['reply-poster', who.clientKey, RATE_LIMITS.replyPerPoster, '連投が多すぎます'],
+      ['post-network', who.networkKey, RATE_LIMITS.postsPerNetwork, '書き込みが混み合っています'],
+      ['post-board', thread.board, RATE_LIMITS.postsPerBoard, 'この板が混み合っています'],
     ],
     now,
   );
@@ -267,7 +273,7 @@ export async function react(env, who, { threadId, no, kind }, now = Date.now()) 
   await enforceRateLimits(
     env,
     salt,
-    [['react-poster', who.clientKey, RATE_LIMITS.reactPerPoster, '反応の付けすぎです。1分ほど待ってください']],
+    [['react-poster', who.clientKey, RATE_LIMITS.reactPerPoster, '反応の付けすぎです']],
     now,
   );
   const mark = await hashKey(salt, `react|${who.clientKey}|${thread.id}|${no}|${kind}`, 22);
