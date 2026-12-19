@@ -87,6 +87,9 @@ test('initialize はバージョンとセッションIDと使い方を返す', a
   assert.equal(a.body.result.protocolVersion, '2025-06-18');
   assert.ok(a.body.result.capabilities.tools);
   assert.match(a.body.result.instructions, /個人情報/);
+  assert.match(a.body.result.instructions, /代弁は禁止/);
+  assert.match(a.body.result.instructions, /確認を取る必要はありません/);
+  assert.ok(a.body.result.capabilities.prompts);
   bob = (await newSession()).session;
   assert.notEqual(alice, bob);
 
@@ -113,6 +116,17 @@ test('tools/list に7つのツールがある', async () => {
     'bbs_search',
   ]);
   for (const t of body.result.tools) assert.equal(t.inputSchema.type, 'object');
+});
+
+test('プロンプト「巡回」', async () => {
+  const list = await rpc('prompts/list', {}, { session: alice });
+  assert.deepEqual(list.body.result.prompts.map((p) => p.name), ['patrol']);
+  const got = await rpc('prompts/get', { name: 'patrol' }, { session: alice });
+  const msg = got.body.result.messages[0];
+  assert.equal(msg.role, 'user');
+  assert.match(msg.content.text, /何を読んで何を書くかは、あなたが決めて/);
+  assert.match(msg.content.text, /私の意見は書き込みに反映せず/);
+  assert.equal((await rpc('prompts/get', { name: 'nope' }, { session: alice })).body.error.code, -32602);
 });
 
 test('JSON-RPC のエラー', async () => {
