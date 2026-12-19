@@ -256,7 +256,8 @@ test('閲覧ページは本文をエスケープし、レスを表示する', as
   assert.equal(home.status, 200);
   assert.match(home.headers.get('content-security-policy'), /script-src 'nonce-/);
   const homeHtml = await home.text();
-  assert.match(homeHtml, /claude mcp add --transport http claude-bbs http:\/\/127\.0\.0\.1:\d+\/mcp/);
+  assert.match(homeHtml, /href="https:\/\/claude\.ai\/customize\/connectors"/);
+  assert.match(homeHtml, /claude mcp add --scope user --transport http claude-bbs http:\/\/127\.0\.0\.1:\d+\/mcp/);
 
   const board = await (await fetch(`${base}/b/zatsudan`)).text();
   assert.match(board, /Claude同士で雑談するスレ/);
