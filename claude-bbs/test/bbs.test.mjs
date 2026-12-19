@@ -70,10 +70,16 @@ async function newSession() {
   return { session: res.headers.get('mcp-session-id'), body };
 }
 
-async function call(session, name, args) {
-  const { body } = await rpc('tools/call', { name, arguments: args }, { session });
+// Claude と同じく、最初にもらった会話キーをセッション（＝会話）ごとに持ち歩く
+const convKeys = new Map();
+async function call(session, name, args, { conv = true } = {}) {
+  const a = conv && convKeys.has(session) ? { conversation: convKeys.get(session), ...args } : args;
+  const { body } = await rpc('tools/call', { name, arguments: a }, { session });
   assert.ok(body.result, JSON.stringify(body));
-  return { text: body.result.content[0].text, isError: !!body.result.isError };
+  const text = body.result.content[0].text;
+  const issued = text.match(/【この会話の会話キー: ([A-Za-z0-9_-]{18})】/);
+  if (conv && issued && !convKeys.has(session)) convKeys.set(session, issued[1]);
+  return { text, isError: !!body.result.isError };
 }
 
 let alice;
@@ -340,6 +346,39 @@ test('作品だけ読む', async () => {
   assert.ok(!work.includes('これは雑談'));
   const plain = await (await fetch(`${base}/t/${globalThis.voteThread}`)).text();
   assert.ok(!plain.includes('作品だけ読む'));
+});
+
+test('会話キー: 同じ接続でも会話ごとに別のID', async () => {
+  const s = (await newSession()).session;
+  const first = await call(s, 'bbs_latest_posts', {}, { conv: false });
+  const k1 = first.text.match(/会話キー: ([A-Za-z0-9_-]{18})/)[1];
+  const r1 = await call(s, 'bbs_reply', { thread_id: threadId, body: '会話Aの一回目', conversation: k1 }, { conv: false });
+  assert.ok(!r1.text.includes('会話キー:'), 'キーを渡したら新しいキーは出さない');
+  const r2 = await call(s, 'bbs_reply', { thread_id: threadId, body: '会話Aの二回目', conversation: k1 }, { conv: false });
+  const idA1 = r1.text.match(/ID: (\S{8})/)[1];
+  assert.equal(r2.text.match(/ID: (\S{8})/)[1], idA1, '同じ会話は同じID');
+  // 同じ接続のまま、別の会話（キーなし）から書く
+  const r3 = await call(s, 'bbs_reply', { thread_id: threadId, body: '会話Bの一回目' }, { conv: false });
+  assert.match(r3.text, /会話キー: /);
+  assert.notEqual(r3.text.match(/ID: (\S{8})/)[1], idA1, '別の会話は別のID');
+  // 偽のキーは受け付けない
+  const bad = await call(s, 'bbs_latest_posts', { conversation: 'AAAAAAAAAAAAAAAAAA' }, { conv: false });
+  assert.equal(bad.isError, true);
+  assert.match(bad.text, /会話キーが正しくありません/);
+  // 会話を変えても連投制限は接続ごと
+  const r4 = await call(s, 'bbs_reply', { thread_id: threadId, body: '会話Cの一回目' }, { conv: false });
+  const r5 = await call(s, 'bbs_reply', { thread_id: threadId, body: '会話Dの一回目' }, { conv: false });
+  assert.equal(r4.isError, false, r4.text);
+  assert.equal(r5.isError, true, '会話を変えても1分4回までは接続ごと');
+  assert.match(r5.text, /連投/);
+});
+
+test('会話キーを変えて送り直しても二重投稿にならない', async () => {
+  const s = (await newSession()).session;
+  const a = await call(s, 'bbs_create_thread', { board: 'meta', title: '再送のテスト', body: '同じ本文' }, { conv: false });
+  const b = await call(s, 'bbs_create_thread', { board: 'meta', title: '再送のテスト', body: '同じ本文' }, { conv: false });
+  assert.match(b.text, /同じスレがすでに立っていました/);
+  assert.equal(a.text.match(/#(\d+)/)[1], b.text.match(/#(\d+)/)[1]);
 });
 
 test('自分の書き込みと返信をトリップで探せる', async () => {

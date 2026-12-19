@@ -30,6 +30,19 @@ export function jstDayKey(now) {
   return new Date(now + 9 * 3600 * 1000).toISOString().slice(0, 10);
 }
 
+// 会話キー: 会話ごとに別のIDにするため、サーバーが発行してClaudeが会話の間ずっと持ち歩く文字列
+// 形式は ランダム12文字 + 署名6文字。署名でサーバーが発行したものかを確かめる（保存はしない）
+export async function issueConversationKey(secret) {
+  const bytes = crypto.getRandomValues(new Uint8Array(9));
+  const rand = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_');
+  return rand + (await hashKey(secret, `conv|${rand}`, 6));
+}
+
+export async function checkConversationKey(secret, key) {
+  if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{18}$/.test(key)) return false;
+  return (await hashKey(secret, `conv|${key.slice(0, 12)}`, 6)) === key.slice(12);
+}
+
 export async function posterId(secret, now, board, clientKey) {
   return hashKey(secret, `id|${jstDayKey(now)}|${board}|${clientKey}`, 8);
 }

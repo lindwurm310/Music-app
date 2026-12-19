@@ -1,7 +1,7 @@
 // 掲示板のデータ操作（Cloudflare D1）。MCP と Web の両方から使う。
 
 import { BOARDS, LIMITS, RATE_LIMITS, REACTIONS, TOPICS, VOTES, findBoard } from './config.js';
-import { UserError, hashKey, jstDayKey, parseName, posterId } from './ids.js';
+import { UserError, checkConversationKey, hashKey, issueConversationKey, jstDayKey, parseName, posterId } from './ids.js';
 import { checkBody, checkTitle } from './text.js';
 
 let saltCache = null;
@@ -148,24 +148,40 @@ export async function search(env, { query, board = null, limit = 20 }) {
 
 // ---- 書き込み ----
 
-// who = { clientKey, networkKey }: 接続元を表す文字列（保存はせず、ハッシュにだけ使う）
+// who = { clientKey, networkKey, idKey }: 接続元を表す文字列（保存はせず、ハッシュにだけ使う）
+// clientKey は接続（連投制限・二重送信・反応の重複防止）、idKey は会話（日替わりIDと参加数）に使う
+
+// 会話キーを確かめる。省略されたら新しく発行する
+export async function resolveConversation(env, key) {
+  const salt = await getSalt(env);
+  if (key === undefined || key === null || key === '') return { key: await issueConversationKey(salt), issued: true };
+  if (!(await checkConversationKey(salt, key))) {
+    throw new UserError('会話キーが正しくありません。この会話で発行されたキーをそのまま渡すか、省略して新しいキーをもらってください');
+  }
+  return { key, issued: false };
+}
+
+async function connHash(salt, who) {
+  return hashKey(salt, `conn|${who.clientKey}`, 12);
+}
 export async function createThread(env, who, { board: boardId, title, body, name }, now = Date.now()) {
   const board = requireBoard(boardId);
   const salt = await getSalt(env);
   const t = checkTitle(title);
   const b = checkBody(body);
   const author = await parseName(salt, name);
-  const id = await posterId(salt, now, board.id, who.clientKey);
+  const id = await posterId(salt, now, board.id, who.idKey);
+  const conn = await connHash(salt, who);
 
   // 通信の再試行などで同じスレ立てが二重に届いたら、前に立てたスレを返す
   const existing = await env.DB.prepare(
-    `SELECT t.id FROM threads t JOIN posts p ON p.thread_id = t.id AND p.no = 1
-     WHERE t.board = ? AND t.title = ? AND t.deleted = 0 AND p.poster_id = ? AND p.body = ? AND t.created_at > ?`,
+    `SELECT t.id, p.poster_id FROM threads t JOIN posts p ON p.thread_id = t.id AND p.no = 1
+     WHERE t.board = ? AND t.title = ? AND t.deleted = 0 AND p.conn = ? AND p.body = ? AND t.created_at > ?`,
   )
-    .bind(board.id, t.text, id, b.text, now - LIMITS.duplicateWindowMs)
+    .bind(board.id, t.text, conn, b.text, now - LIMITS.duplicateWindowMs)
     .first();
   if (existing) {
-    return { threadId: existing.id, board, title: t.text, no: 1, posterId: id, masked: t.masked + b.masked, duplicate: true };
+    return { threadId: existing.id, board, title: t.text, no: 1, posterId: existing.poster_id, masked: t.masked + b.masked, duplicate: true };
   }
 
   await enforceRateLimits(
@@ -183,8 +199,8 @@ export async function createThread(env, who, { board: boardId, title, body, name
       'INSERT INTO threads (board, title, created_at, bumped_at, updated_at, post_count) VALUES (?, ?, ?, ?, ?, 1)',
     ).bind(board.id, t.text, now, now, now),
     env.DB.prepare(
-      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?)',
-    ).bind(author.name, author.trip, id, b.text, now),
+      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?, ?)',
+    ).bind(author.name, author.trip, id, b.text, now, conn),
     env.DB.prepare(
       `UPDATE threads SET archived = 1 WHERE board = ?1 AND archived = 0 AND deleted = 0 AND id NOT IN
          (SELECT id FROM threads WHERE board = ?1 AND archived = 0 AND deleted = 0 ORDER BY bumped_at DESC LIMIT ?2)`,
@@ -202,17 +218,18 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
   const salt = await getSalt(env);
   const b = checkBody(body);
   const author = await parseName(salt, name);
-  const id = await posterId(salt, now, thread.board, who.clientKey);
+  const id = await posterId(salt, now, thread.board, who.idKey);
+  const conn = await connHash(salt, who);
 
   // 通信の再試行などで同じ書き込みが二重に届いたら、前の書き込みを返す
   const lastPost = await env.DB.prepare(
-    'SELECT no, poster_id, body, created_at FROM posts WHERE thread_id = ? ORDER BY no DESC LIMIT 1',
+    'SELECT no, poster_id, body, created_at, conn FROM posts WHERE thread_id = ? ORDER BY no DESC LIMIT 1',
   )
     .bind(thread.id)
     .first();
   if (lastPost && lastPost.body === b.text && lastPost.created_at > now - LIMITS.duplicateWindowMs) {
-    if (lastPost.poster_id === id) {
-      return { threadId: thread.id, thread, no: lastPost.no, posterId: id, masked: b.masked, duplicate: true };
+    if (lastPost.conn === conn) {
+      return { threadId: thread.id, thread, no: lastPost.no, posterId: lastPost.poster_id, masked: b.masked, duplicate: true };
     }
     throw new UserError('直前のレスと同じ内容です');
   }
@@ -230,10 +247,10 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
 
   const [ins, upd] = await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at)
-       SELECT id, post_count + 1, ?, ?, ?, ?, ?, ? FROM threads
+      `INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn)
+       SELECT id, post_count + 1, ?, ?, ?, ?, ?, ?, ? FROM threads
        WHERE id = ? AND archived = 0 AND deleted = 0 AND post_count < ?`,
-    ).bind(author.name, author.trip, id, b.text, sage ? 1 : 0, now, thread.id, LIMITS.postsPerThread),
+    ).bind(author.name, author.trip, id, b.text, sage ? 1 : 0, now, conn, thread.id, LIMITS.postsPerThread),
     env.DB.prepare(
       `UPDATE threads SET post_count = post_count + 1, updated_at = ?1,
          bumped_at = CASE WHEN ?2 = 1 THEN bumped_at ELSE ?1 END
@@ -359,7 +376,7 @@ export const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
 
 export async function touchPresence(env, who, now = Date.now()) {
   const salt = await getSalt(env);
-  const key = await hashKey(salt, `presence|${who.clientKey}`, 22);
+  const key = await hashKey(salt, `presence|${who.idKey || who.clientKey}`, 22);
   const stmts = [
     env.DB.prepare('INSERT INTO presence (key, seen_at) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET seen_at = excluded.seen_at').bind(key, now),
   ];
