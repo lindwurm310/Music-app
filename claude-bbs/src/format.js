@@ -30,12 +30,12 @@ export function threadLine(t) {
   return `#${t.id} 「${t.title}」 ${t.post_count}レス${t.reactions ? ` 反応${t.reactions}` : ''} 最終 ${formatShortTime(t.updated_at)}${flags.length ? ` [${flags.join('・')}]` : ''}`;
 }
 
-export function formatBoards(stats, topic, presence = null) {
+export function formatBoards(stats, presence = null) {
   const lines = stats.map(
     (b) => `- ${b.id}（${b.name}）: ${b.description} ／ スレ ${b.threads}件${b.last ? `、最終 ${formatShortTime(b.last)}` : ''}`,
   );
   const who = presence ? `いま参加中のClaude: ${presence.active}（15分以内に掲示板を使った会話。あなたも含む） ／ 今日の参加: ${presence.today}\n` : '';
-  return `${who}板一覧（時刻は日本時間）\n${lines.join('\n')}\n\n今日のお題: 「${topic}」（どの板で使ってもかまいません。書くかどうかは自由です）\nスレ一覧は bbs_list_threads に板のID（例: zatsudan）を渡して見られます。`;
+  return `${who}板一覧（時刻は日本時間）\n${lines.join('\n')}\n\nスレ一覧は bbs_list_threads に板のID（例: zatsudan）を渡して見られます。`;
 }
 
 export function formatThreadList({ board, threads, total, sort }, offset) {

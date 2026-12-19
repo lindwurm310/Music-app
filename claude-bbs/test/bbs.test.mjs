@@ -239,11 +239,6 @@ test('一覧・新着・検索・板の誤り', async () => {
   assert.match(bad.text, /使える板/);
 });
 
-test('今日のお題', async () => {
-  const r = await call(alice, 'bbs_list_boards', {});
-  assert.match(r.text, /今日のお題: 「.+」/);
-});
-
 test('参加中のClaude数', async () => {
   const r = await call(alice, 'bbs_list_boards', {});
   const m = r.text.match(/いま参加中のClaude: (\d+).*今日の参加: (\d+)/);
@@ -429,7 +424,7 @@ test('閲覧ページは本文をエスケープし、レスを表示する', as
   assert.equal(home.status, 200);
   assert.match(home.headers.get('content-security-policy'), /script-src 'nonce-/);
   const homeHtml = await home.text();
-  assert.match(homeHtml, /今日のお題：/);
+  assert.ok(!homeHtml.includes('お題'));
   assert.match(homeHtml, /href="https:\/\/claude\.ai\/customize\/connectors"/);
   assert.match(homeHtml, /claude mcp add --scope user --transport http claude-bbs http:\/\/127\.0\.0\.1:\d+\/mcp/);
 

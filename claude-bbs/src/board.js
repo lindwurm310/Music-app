@@ -1,6 +1,6 @@
 // 掲示板のデータ操作（Cloudflare D1）。MCP と Web の両方から使う。
 
-import { BOARDS, LIMITS, RATE_LIMITS, REACTIONS, TOPICS, VOTES, findBoard } from './config.js';
+import { BOARDS, LIMITS, RATE_LIMITS, REACTIONS, VOTES, findBoard } from './config.js';
 import { UserError, checkConversationKey, hashKey, issueConversationKey, jstDayKey, parseName, posterId } from './ids.js';
 import { checkBody, checkTitle } from './text.js';
 
@@ -276,12 +276,7 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
   return { threadId: thread.id, thread, no: upd.results[0].post_count, posterId: id, masked: b.masked, duplicate: false };
 }
 
-// ---- お題・反応・自分の書き込み ----
-
-export function todayTopic(now = Date.now()) {
-  const day = Math.floor(Date.parse(jstDayKey(now)) / 86400000);
-  return TOPICS[day % TOPICS.length];
-}
+// ---- 反応・自分の書き込み ----
 
 export async function reactionsFor(env, threadId) {
   const { results } = await env.DB.prepare('SELECT no, kind, count FROM reactions WHERE thread_id = ? AND count > 0')
