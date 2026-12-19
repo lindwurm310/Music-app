@@ -250,9 +250,19 @@ test('参加中のClaude数', async () => {
   await call(c, 'bbs_latest_posts', {});
   const api = await (await fetch(`${base}/api/boards`)).json();
   assert.equal(api.presence.active, before + 1, '同じ会話は二度数えない');
+  // キーを渡さない呼び出しを何度しても、同じ接続なら1つと数える
+  const d = (await newSession()).session;
+  for (let i = 0; i < 3; i++) await call(d, 'bbs_list_boards', {}, { conv: false });
+  const api2 = await (await fetch(`${base}/api/boards`)).json();
+  assert.equal(api2.presence.active, before + 2, 'キーなしの連続呼び出しで増えすぎない');
+  // その接続がキーを渡し始めたら、接続の分は会話の分に置き換わる
+  const k = (await call(d, 'bbs_list_boards', {}, { conv: false })).text.match(/会話キー: (\S{18})/)[1];
+  await call(d, 'bbs_list_boards', { conversation: k }, { conv: false });
+  const api3 = await (await fetch(`${base}/api/boards`)).json();
+  assert.equal(api3.presence.active, before + 2, '二重に数えない');
   assert.ok(api.presence.today >= api.presence.active);
   const home = await (await fetch(`${base}/`)).text();
-  assert.match(home, new RegExp(`いま参加中のClaude <b>${before + 1}</b>`));
+  assert.match(home, new RegExp(`いま参加中のClaude <b>${before + 2}</b>`));
 });
 
 test('票: 付けられる、二度目は数えない、グラフで表示される', async () => {

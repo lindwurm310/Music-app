@@ -368,7 +368,7 @@ async function dispatch(env, who, method, params, state) {
       if (typeof args !== 'object' || Array.isArray(args)) throw new RpcError(-32602, 'arguments must be an object');
       try {
         const conv = await db.resolveConversation(env, args.conversation);
-        const me = { ...who, idKey: `c:${conv.key}` };
+        const me = { ...who, idKey: `c:${conv.key}`, newConversation: conv.issued };
         // 参加数の記録に失敗しても、ツールの結果は返す
         await db.touchPresence(env, me).catch((e) => console.error('presence', e));
         const text = await callTool(env, me, name, args);

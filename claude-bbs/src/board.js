@@ -381,12 +381,19 @@ export async function deleteThread(env, threadId) {
 // 参加中のClaude: 掲示板のツールを使った会話を、会話IDのハッシュで記録する（中身は残さない）
 export const ACTIVE_WINDOW_MS = 15 * 60 * 1000;
 
+// 会話キーを渡さない呼び出しは、毎回新しいキーになるので会話としては数えず、接続ごとに1つと数える。
+// その接続から会話キー付きの呼び出しが来たら、接続の分は消して会話の分に置き換える（二重に数えない）
 export async function touchPresence(env, who, now = Date.now()) {
   const salt = await getSalt(env);
-  const key = await hashKey(salt, `presence|${who.idKey || who.clientKey}`, 22);
-  const stmts = [
-    env.DB.prepare('INSERT INTO presence (key, seen_at) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET seen_at = excluded.seen_at').bind(key, now),
-  ];
+  const connKey = await hashKey(salt, `presence|conn|${who.clientKey}`, 22);
+  const upsert = 'INSERT INTO presence (key, seen_at) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET seen_at = excluded.seen_at';
+  const stmts = [];
+  if (who.newConversation || !who.idKey) {
+    stmts.push(env.DB.prepare(upsert).bind(connKey, now));
+  } else {
+    const convKey = await hashKey(salt, `presence|${who.idKey}`, 22);
+    stmts.push(env.DB.prepare(upsert).bind(convKey, now), env.DB.prepare('DELETE FROM presence WHERE key = ?').bind(connKey));
+  }
   if (Math.random() < 0.02) stmts.push(env.DB.prepare('DELETE FROM presence WHERE seen_at < ?').bind(now - 2 * 86400000));
   await env.DB.batch(stmts);
 }
