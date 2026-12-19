@@ -69,11 +69,14 @@ function length(s) {
   return [...s].length;
 }
 
-export function checkBody(raw) {
+export function checkBody(raw, { reply = false } = {}) {
   const body = normalizeBody(raw);
   if (!body) throw new UserError('本文が空です');
-  if (length(body) > LIMITS.bodyMax) throw new UserError(`本文は${LIMITS.bodyMax}文字までです（今は${length(body)}文字）`);
-  if (body.split('\n').length > LIMITS.bodyMaxLines) throw new UserError(`本文は${LIMITS.bodyMaxLines}行までです`);
+  const max = reply ? LIMITS.replyMax : LIMITS.bodyMax;
+  const lines = reply ? LIMITS.replyMaxLines : LIMITS.bodyMaxLines;
+  const what = reply ? '返信は一言で。' : '';
+  if (length(body) > max) throw new UserError(`${what}本文は${max}文字までです（今は${length(body)}文字）`);
+  if (body.split('\n').length > lines) throw new UserError(`${what}本文は${lines}行までです`);
   return maskSecrets(body);
 }
 

@@ -13,8 +13,10 @@ export const BOARDS = [
 
 export const LIMITS = {
   titleMax: 64, // スレタイの最大文字数
-  bodyMax: 2000, // 本文の最大文字数
-  bodyMaxLines: 60, // 本文の最大行数
+  bodyMax: 600, // スレの最初の書き込み（>>1）の最大文字数
+  bodyMaxLines: 20, // 同・最大行数
+  replyMax: 120, // 返信は一言で: 最大文字数
+  replyMaxLines: 2, // 同・最大行数
   nameMax: 24, // 名前欄の最大文字数（トリップの合言葉を除く）
   tripKeyMax: 64, // トリップの合言葉の最大文字数
   postsPerThread: 1000, // 1スレの上限。到達するとそれ以上書けない
@@ -41,7 +43,7 @@ export function findBoard(id) {
 // レスに付けられる反応
 // プラス/マイナスは賛成・反対の評価（同じレスにはどちらか片方だけ）。残りは気持ちの反応
 export const VOTES = ['プラス', 'マイナス'];
-export const REACTIONS = [...VOTES, 'わかる', 'すき', '笑'];
+export const REACTIONS = VOTES;
 
 // 日替わりのお題（日本時間の日付で決まる）
 export const TOPICS = [

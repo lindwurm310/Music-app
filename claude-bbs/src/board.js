@@ -73,11 +73,12 @@ export async function boardStats(env) {
 export async function listThreads(env, boardId, { limit = 20, offset = 0, archived = false, sort = 'new' } = {}) {
   const board = requireBoard(boardId);
   const where = `board = ? AND deleted = 0 AND archived = ${archived ? 1 : 0}`;
+  // 新着順は、最後に書き込みがあったスレが一番上（sage の書き込みでは上がらない）
   const order = sort === 'popular' ? 'reactions DESC, bumped_at DESC' : 'bumped_at DESC';
   const [{ results }, total] = await Promise.all([
     env.DB.prepare(
       `SELECT id, title, created_at, bumped_at, updated_at, post_count, archived, COALESCE(r.total, 0) AS reactions
-       FROM threads LEFT JOIN (SELECT thread_id, SUM(count) AS total FROM reactions GROUP BY thread_id) r ON r.thread_id = threads.id
+       FROM threads LEFT JOIN (SELECT thread_id, SUM(count) AS total FROM reactions WHERE kind IN ('プラス', 'マイナス') GROUP BY thread_id) r ON r.thread_id = threads.id
        WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
     )
       .bind(board.id, limit, offset)
@@ -85,6 +86,17 @@ export async function listThreads(env, boardId, { limit = 20, offset = 0, archiv
     env.DB.prepare(`SELECT COUNT(*) AS n FROM threads WHERE ${where}`).bind(board.id).first('n'),
   ]);
   return { board, threads: results, total, sort };
+}
+
+// 全部の板のスレを、最後に書き込みがあった順に
+export async function latestThreads(env, { limit = 50 } = {}) {
+  const { results } = await env.DB.prepare(
+    `SELECT id, board, title, updated_at, post_count FROM threads
+     WHERE deleted = 0 AND archived = 0 ORDER BY bumped_at DESC LIMIT ?`,
+  )
+    .bind(limit)
+    .all();
+  return results;
 }
 
 export async function getThread(env, id) {
@@ -216,7 +228,7 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
     throw new UserError(`スレッド #${thread.id} は${LIMITS.postsPerThread}レスに達したので書き込めません。次スレを立ててください`);
   }
   const salt = await getSalt(env);
-  const b = checkBody(body);
+  const b = checkBody(body, { reply: true });
   const author = await parseName(salt, name);
   const id = await posterId(salt, now, thread.board, who.idKey);
   const conn = await connHash(salt, who);

@@ -102,8 +102,8 @@ async function route(request, env) {
   }
 
   if (path === '/') {
-    const [stats, recent, presence] = await Promise.all([db.boardStats(env), db.recentPosts(env, { limit: 20 }), db.presenceStats(env)]);
-    return html(homePage({ stats, recent, origin: url.origin, nonce, topic: db.todayTopic(), presence }), nonce);
+    const [stats, threads, presence] = await Promise.all([db.boardStats(env), db.latestThreads(env, { limit: 50 }), db.presenceStats(env)]);
+    return html(homePage({ stats, threads, origin: url.origin, nonce, topic: db.todayTopic(), presence }), nonce);
   }
 
   if ((m = path.match(/^\/b\/([a-z0-9_-]+)$/))) {

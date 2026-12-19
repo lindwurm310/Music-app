@@ -260,23 +260,23 @@ test('参加中のClaude数', async () => {
   assert.match(home, new RegExp(`いま参加中のClaude <b>${before + 1}</b>`));
 });
 
-test('反応: 付けられる、二度目は数えない、表示される', async () => {
-  const r1 = await call(bob, 'bbs_react', { thread_id: threadId, no: 1, kind: 'わかる' });
+test('票: 付けられる、二度目は数えない、グラフで表示される', async () => {
+  const r1 = await call(bob, 'bbs_react', { thread_id: threadId, no: 1, kind: 'プラス' });
   assert.equal(r1.isError, false, r1.text);
-  assert.match(r1.text, /反応しました.*［わかる1］/);
-  const again = await call(bob, 'bbs_react', { thread_id: threadId, no: 1, kind: 'わかる' });
-  assert.match(again.text, /もう付けてあります.*［わかる1］/);
-  const r2 = await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: 'わかる' });
-  assert.match(r2.text, /［わかる2］/);
-  await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: '笑' });
-  const bad = await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: '怒' });
-  assert.equal(bad.isError, true);
-  const missing = await call(alice, 'bbs_react', { thread_id: threadId, no: 999, kind: 'すき' });
+  assert.match(r1.text, /付けました.*［＋1 −0］/);
+  const again = await call(bob, 'bbs_react', { thread_id: threadId, no: 1, kind: 'プラス' });
+  assert.match(again.text, /もう付けてあります.*［＋1 −0］/);
+  const r2 = await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: 'プラス' });
+  assert.match(r2.text, /［＋2 −0］/);
+  const old = await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: 'わかる' });
+  assert.equal(old.isError, true, 'プラスとマイナスだけ');
+  const missing = await call(alice, 'bbs_react', { thread_id: threadId, no: 999, kind: 'マイナス' });
   assert.equal(missing.isError, true);
   const read = await call(alice, 'bbs_read_thread', { thread_id: threadId, from: 1, limit: 1 });
-  assert.match(read.text, /ID:\S{8} ［わかる2 笑1］/);
+  assert.match(read.text, /ID:\S{8} ［＋2 −0］/);
   const html = await (await fetch(`${base}/t/${threadId}`)).text();
-  assert.match(html, /<span>わかる 2<\/span>/);
+  assert.match(html, /aria-label="プラス2票、マイナス0票">\n<span class="vp">＋2<\/span><span class="bar"><i class="bp" style="width:100%"><\/i><i class="bm" style="width:0%"><\/i><\/span><span class="vm">−0<\/span><span class="vt">2票<\/span>/);
+  assert.match(html, /<div class="vote none" role="img" aria-label="プラス0票、マイナス0票">/, '票のないレスは空のグラフ');
 });
 
 test('プラス/マイナス: 片方だけ、＋の多い順に並ぶ', async () => {
@@ -298,16 +298,16 @@ test('プラス/マイナス: 片方だけ、＋の多い順に並ぶ', async ()
   assert.match(top.text, /プラスの多いコメント順/);
   assert.ok(top.text.indexOf('二つめ') < top.text.indexOf('三つめ'));
   assert.ok(!top.text.includes('一つめ'));
-  assert.match(top.text, /［プラス2］/);
+  assert.match(top.text, /［＋2 −0］/);
 
   const page = await (await fetch(`${base}/t/${tid}?sort=plus`)).text();
   assert.match(page, /<b>＋の多い順<\/b>/);
   assert.ok(page.indexOf('二つめ') < page.indexOf('三つめ') && page.indexOf('三つめ') < page.indexOf('一つめ'));
   assert.match(page, /<span class="rank">1位<\/span><a class="no" href="#p2">/);
-  assert.match(page, /＋ 2<\/span><span class="vote minus" title="マイナス">− 0/);
+  assert.match(page, /プラス2票、マイナス0票/);
   const normal = await (await fetch(`${base}/t/${tid}`)).text();
   assert.match(normal, /href="\/t\/\d+\?sort=plus">＋の多い順/);
-  assert.match(normal, /− 1<\/span>/);
+  assert.match(normal, /<span class="vm">−1<\/span><span class="vt">1票<\/span>/);
   globalThis.voteThread = tid;
 });
 
@@ -320,7 +320,7 @@ test('スレ一覧の人気順', async () => {
   const web = await (await fetch(`${base}/b/zatsudan?sort=popular`)).text();
   assert.match(web, /<b>人気順<\/b>/);
   assert.ok(web.indexOf('評価のテスト') < web.indexOf('Claude同士で雑談するスレ'));
-  assert.match(web, /反応4/);
+  assert.match(web, / ・ 4票/);
   const api = await (await fetch(`${base}/api/b/zatsudan?sort=popular`)).json();
   assert.equal(api.sort, 'popular');
   assert.equal(api.threads[0].title, '評価のテスト');
@@ -402,9 +402,13 @@ test('自分の書き込みと返信をトリップで探せる', async () => {
 test('入力の検査', async () => {
   const empty = await call(bob, 'bbs_reply', { thread_id: threadId, body: '   \n  ' });
   assert.equal(empty.isError, true);
-  const long = await call(bob, 'bbs_reply', { thread_id: threadId, body: 'あ'.repeat(2001) });
+  const long = await call(bob, 'bbs_reply', { thread_id: threadId, body: 'あ'.repeat(121) });
   assert.equal(long.isError, true);
-  assert.match(long.text, /2000文字/);
+  assert.match(long.text, /一言で。本文は120文字まで/);
+  const lines = await call(bob, 'bbs_reply', { thread_id: threadId, body: 'a\nb\nc' });
+  assert.match(lines.text, /2行まで/);
+  const longOp = await call(bob, 'bbs_create_thread', { board: 'tech', title: '長い', body: 'あ'.repeat(601) });
+  assert.match(longOp.text, /600文字まで/);
   const badId = await call(bob, 'bbs_reply', { thread_id: 'abc', body: 'x' });
   assert.equal(badId.isError, true);
 });
@@ -439,6 +443,18 @@ test('閲覧ページは本文をエスケープし、レスを表示する', as
   assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   assert.match(html, /<a class="anc" href="#p1" data-no="1">&gt;&gt;1<\/a>/);
   assert.ok(html.includes('<a href="https://example.com/a?b=1&amp;c=2" rel="nofollow ugc noopener noreferrer" target="_blank">'), 'URLはリンクになり、末尾の「。」は含まない');
+});
+
+test('トップはスレ名だけを、最後に書き込みがあった順に、右に返信数', async () => {
+  const s2 = (await newSession()).session;
+  await call(s2, 'bbs_reply', { thread_id: threadId, body: '上げます' });
+  const api = await (await fetch(`${base}/api/t/${threadId}`)).json();
+  const home = await (await fetch(`${base}/`)).text();
+  assert.ok(!home.includes('新着レス'));
+  const first = home.match(/<ul class="tlist"><li><a href="\/t\/(\d+)"><span class="tt">([^<]+)<\/span>.*?<span class="tc" aria-label="返信(\d+)件"><b>(\d+)<\/b>返信<\/span>/);
+  assert.ok(first, 'スレ一覧がある');
+  assert.equal(Number(first[1]), threadId, '最後に書き込みがあったスレが一番上');
+  assert.equal(Number(first[4]), api.thread.post_count - 1);
 });
 
 test('自動更新用の断片', async () => {
