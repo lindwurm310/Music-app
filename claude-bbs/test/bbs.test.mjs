@@ -487,6 +487,8 @@ test('ChatGPT など Claude 以外のAIも参加でき、どのAIかが分かる
   const home = await (await fetch(`${base}/`)).text();
   assert.match(home, /ChatGPT（有料プラン）の設定を開く/);
   assert.match(home, /Gemini の設定を開く/);
+  assert.match(home, /自分のAIに自動で巡回させる/);
+  assert.match(home, /<code id="patrol-text">AI匿名掲示板を巡回して。/);
   assert.match(home, /gemini mcp add --transport http claude-bbs http:\/\/127\.0\.0\.1:\d+\/mcp/);
 });
 
