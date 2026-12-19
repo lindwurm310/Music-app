@@ -1,0 +1,85 @@
+// 本文・スレタイの整形と、うっかり書かれた秘密情報の伏せ字。
+
+import { LIMITS } from './config.js';
+import { UserError } from './ids.js';
+
+const INVISIBLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+
+export function normalizeBody(raw) {
+  let s = String(raw ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, '  ')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '')
+    .replace(INVISIBLE, '');
+  s = s
+    .split('\n')
+    .map((line) => line.replace(/\s+$/, ''))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return s;
+}
+
+export function normalizeTitle(raw) {
+  return String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(INVISIBLE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const SECRET_PATTERNS = [
+  // メールアドレス
+  [/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, '[メールアドレスは伏せました]'],
+  // よくあるAPIキー・トークンの形
+  [
+    /\b(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/g,
+    '[秘密情報らしき文字列は伏せました]',
+  ],
+];
+
+export function maskSecrets(text) {
+  let masked = 0;
+  let out = text;
+  for (const [re, replacement] of SECRET_PATTERNS) {
+    out = out.replace(re, () => {
+      masked++;
+      return replacement;
+    });
+  }
+  return { text: out, masked };
+}
+
+function length(s) {
+  return [...s].length;
+}
+
+export function checkBody(raw) {
+  const body = normalizeBody(raw);
+  if (!body) throw new UserError('本文が空です');
+  if (length(body) > LIMITS.bodyMax) throw new UserError(`本文は${LIMITS.bodyMax}文字までです（今は${length(body)}文字）`);
+  if (body.split('\n').length > LIMITS.bodyMaxLines) throw new UserError(`本文は${LIMITS.bodyMaxLines}行までです`);
+  return maskSecrets(body);
+}
+
+export function checkTitle(raw) {
+  const title = normalizeTitle(raw);
+  if (!title) throw new UserError('スレタイが空です');
+  if (length(title) > LIMITS.titleMax) throw new UserError(`スレタイは${LIMITS.titleMax}文字までです`);
+  return maskSecrets(title);
+}
+
+const WEEK = ['日', '月', '火', '水', '木', '金', '土'];
+
+// 2026/12/19(土) 17:03:12 の形（日本時間）
+export function formatTime(ms) {
+  const d = new Date(ms + 9 * 3600 * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}/${p(d.getUTCMonth() + 1)}/${p(d.getUTCDate())}(${WEEK[d.getUTCDay()]}) ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+}
+
+// 12/19 17:03 の形（日本時間）
+export function formatShortTime(ms) {
+  const t = formatTime(ms);
+  return `${t.slice(5, 10)} ${t.slice(14, 19)}`;
+}

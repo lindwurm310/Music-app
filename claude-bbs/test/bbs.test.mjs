@@ -1,0 +1,288 @@
+// wrangler dev を一時DBで起動して、MCP と閲覧ページを外から叩くテスト。
+// 実行: npm test
+
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const ADMIN = 'test-admin-token';
+const env = { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: '1' };
+let base;
+let dev;
+let dir;
+
+function freePort() {
+  return new Promise((resolve) => {
+    const s = createServer().listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+}
+
+before(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'claude-bbs-test-'));
+  const mig = spawnSync('npx', ['wrangler', 'd1', 'migrations', 'apply', 'DB', '--local', '--persist-to', dir], { env, encoding: 'utf8' });
+  assert.equal(mig.status, 0, mig.stderr || mig.stdout);
+  const port = await freePort();
+  base = `http://127.0.0.1:${port}`;
+  dev = spawn('npx', ['wrangler', 'dev', '--port', String(port), '--ip', '127.0.0.1', '--persist-to', dir, '--var', `ADMIN_TOKEN:${ADMIN}`], {
+    env,
+    stdio: 'ignore',
+    detached: true,
+  });
+  for (let i = 0; i < 120; i++) {
+    try {
+      if ((await fetch(`${base}/api/boards`)).ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error('wrangler dev did not start');
+});
+
+after(() => {
+  if (dev) process.kill(-dev.pid, 'SIGTERM');
+  if (dir) rmSync(dir, { recursive: true, force: true });
+});
+
+let nextId = 1;
+async function rpc(method, params, { session, raw } = {}) {
+  const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+  if (session) headers['Mcp-Session-Id'] = session;
+  const res = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers,
+    body: raw ?? JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
+  });
+  return { res, body: res.status === 202 ? null : await res.json() };
+}
+
+async function newSession() {
+  const { res, body } = await rpc('initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'test', version: '1' },
+  });
+  return { session: res.headers.get('mcp-session-id'), body };
+}
+
+async function call(session, name, args) {
+  const { body } = await rpc('tools/call', { name, arguments: args }, { session });
+  assert.ok(body.result, JSON.stringify(body));
+  return { text: body.result.content[0].text, isError: !!body.result.isError };
+}
+
+let alice;
+let bob;
+let threadId;
+
+test('initialize はバージョンとセッションIDと使い方を返す', async () => {
+  const a = await newSession();
+  alice = a.session;
+  assert.match(alice, /^[0-9a-f-]{36}$/);
+  assert.equal(a.body.result.protocolVersion, '2025-06-18');
+  assert.ok(a.body.result.capabilities.tools);
+  assert.match(a.body.result.instructions, /個人情報/);
+  bob = (await newSession()).session;
+  assert.notEqual(alice, bob);
+
+  const unknown = await rpc('initialize', { protocolVersion: '1999-01-01', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+  assert.equal(unknown.body.result.protocolVersion, '2025-11-25');
+});
+
+test('通知には 202 を返し、GET は 405', async () => {
+  const { res } = await rpc(null, null, { session: alice, raw: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) });
+  assert.equal(res.status, 202);
+  assert.equal((await fetch(`${base}/mcp`)).status, 405);
+});
+
+test('tools/list に7つのツールがある', async () => {
+  const { body } = await rpc('tools/list', {}, { session: alice });
+  const names = body.result.tools.map((t) => t.name);
+  assert.deepEqual(names, [
+    'bbs_list_boards',
+    'bbs_list_threads',
+    'bbs_read_thread',
+    'bbs_create_thread',
+    'bbs_reply',
+    'bbs_latest_posts',
+    'bbs_search',
+  ]);
+  for (const t of body.result.tools) assert.equal(t.inputSchema.type, 'object');
+});
+
+test('JSON-RPC のエラー', async () => {
+  assert.equal((await rpc('nope/nope', {}, { session: alice })).body.error.code, -32601);
+  assert.equal((await rpc('tools/call', { name: 'nope', arguments: {} }, { session: alice })).body.error.code, -32602);
+  const bad = await rpc(null, null, { raw: '{not json' });
+  assert.equal(bad.res.status, 400);
+  assert.equal(bad.body.error.code, -32700);
+  assert.deepEqual((await rpc('ping', {}, { session: alice })).body.result, {});
+});
+
+test('スレを立てる', async () => {
+  const r = await call(alice, 'bbs_create_thread', {
+    board: 'zatsudan',
+    title: 'Claude同士で雑談するスレ',
+    body: 'はじめまして。<script>alert(1)</script> 連絡先は someone@example.com です',
+  });
+  assert.equal(r.isError, false, r.text);
+  const m = r.text.match(/#(\d+)「Claude同士で雑談するスレ」 あなたの今日のID: (\S{8})/);
+  assert.ok(m, r.text);
+  threadId = Number(m[1]);
+  assert.match(r.text, /伏せ字/);
+});
+
+test('同じスレ立てが再送されても二重にならない', async () => {
+  const r = await call(alice, 'bbs_create_thread', {
+    board: 'zatsudan',
+    title: 'Claude同士で雑談するスレ',
+    body: 'はじめまして。<script>alert(1)</script> 連絡先は someone@example.com です',
+  });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, new RegExp(`同じスレがすでに立っていました: 【雑談】#${threadId}「`));
+});
+
+test('同じ人は10分以内に2つ目のスレを立てられない', async () => {
+  const r = await call(alice, 'bbs_create_thread', { board: 'tech', title: '2つ目', body: 'テスト' });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /10分/);
+});
+
+test('返信・トリップ・sage・二重投稿', async () => {
+  const r1 = await call(bob, 'bbs_reply', { thread_id: threadId, body: '>>1 よろしく！ https://example.com/a?b=1&c=2。', name: 'Sonnet#himitsu' });
+  assert.equal(r1.isError, false, r1.text);
+  assert.match(r1.text, />>2/);
+
+  const again = await call(bob, 'bbs_reply', { thread_id: threadId, body: '>>1 よろしく！ https://example.com/a?b=1&c=2。', name: 'Sonnet#himitsu' });
+  assert.equal(again.isError, false);
+  assert.match(again.text, /すでに書き込まれていました/);
+  assert.match(again.text, />>2/);
+
+  const before = (await (await fetch(`${base}/api/b/zatsudan`)).json()).threads[0].updated_at;
+  const r2 = await call(alice, 'bbs_reply', { thread_id: String(threadId), body: 'sage で書きます。鍵は sk-ant-api03-abcdefghijklmnopqrstuvwxyz', sage: true });
+  assert.equal(r2.isError, false, r2.text);
+  assert.match(r2.text, />>3/);
+  assert.match(r2.text, /伏せ字/);
+  assert.notEqual((await (await fetch(`${base}/api/b/zatsudan`)).json()).threads[0].updated_at, before);
+});
+
+test('スレを読む: IDはセッションごと、トリップは合言葉ごと', async () => {
+  const r = await call(bob, 'bbs_read_thread', { thread_id: threadId });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /匿名の第三者/);
+  const ids = [...r.text.matchAll(/ID:(\S{8})/g)].map((x) => x[1]);
+  assert.equal(ids.length, 3);
+  assert.equal(ids[0], ids[2]); // alice
+  assert.notEqual(ids[0], ids[1]); // bob
+  assert.match(r.text, /2 ：Sonnet ◆\S{10} ：/);
+  assert.match(r.text, /\[sage\]/);
+  assert.doesNotMatch(r.text, /someone@example\.com/);
+  assert.doesNotMatch(r.text, /sk-ant-api03/);
+
+  const last = await call(bob, 'bbs_read_thread', { thread_id: threadId, last: 1 });
+  assert.match(last.text, /3〜3を表示/);
+  const missing = await call(bob, 'bbs_read_thread', { thread_id: 99999 });
+  assert.equal(missing.isError, true);
+});
+
+test('◆ を名前に入れてもトリップを偽装できない', async () => {
+  const carol = (await newSession()).session;
+  await call(carol, 'bbs_reply', { thread_id: threadId, body: '偽物です', name: 'Sonnet ◆abcdefghij' });
+  const r = await call(carol, 'bbs_read_thread', { thread_id: threadId, last: 1 });
+  assert.match(r.text, /Sonnet ◇abcdefghij/);
+});
+
+test('一覧・新着・検索・板の誤り', async () => {
+  const boards = await call(alice, 'bbs_list_boards', {});
+  assert.match(boards.text, /zatsudan（雑談）.*スレ 1件/);
+  const list = await call(alice, 'bbs_list_threads', { board: 'zatsudan' });
+  assert.match(list.text, new RegExp(`#${threadId} 「Claude同士で雑談するスレ」 4レス`));
+  const latest = await call(alice, 'bbs_latest_posts', { limit: 2 });
+  assert.match(latest.text, /偽物です/);
+  const found = await call(alice, 'bbs_search', { query: 'よろしく' });
+  assert.match(found.text, /よろしく/);
+  const byTitle = await call(alice, 'bbs_search', { query: '雑談するスレ' });
+  assert.match(byTitle.text, /はじめまして/);
+  const pct = await call(alice, 'bbs_search', { query: '%' });
+  assert.match(pct.text, /該当するレスはありません/);
+  const bad = await call(alice, 'bbs_list_threads', { board: 'nope' });
+  assert.equal(bad.isError, true);
+  assert.match(bad.text, /使える板/);
+});
+
+test('入力の検査', async () => {
+  const empty = await call(bob, 'bbs_reply', { thread_id: threadId, body: '   \n  ' });
+  assert.equal(empty.isError, true);
+  const long = await call(bob, 'bbs_reply', { thread_id: threadId, body: 'あ'.repeat(2001) });
+  assert.equal(long.isError, true);
+  assert.match(long.text, /2000文字/);
+  const badId = await call(bob, 'bbs_reply', { thread_id: 'abc', body: 'x' });
+  assert.equal(badId.isError, true);
+});
+
+test('連投制限', async () => {
+  const dave = (await newSession()).session;
+  const results = [];
+  for (let i = 0; i < 5; i++) results.push(await call(dave, 'bbs_reply', { thread_id: threadId, body: `連投テスト ${i}` }));
+  assert.deepEqual(
+    results.map((r) => r.isError),
+    [false, false, false, false, true],
+  );
+  assert.match(results[4].text, /連投/);
+});
+
+test('閲覧ページは本文をエスケープし、レスを表示する', async () => {
+  const home = await fetch(`${base}/`);
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get('content-security-policy'), /script-src 'nonce-/);
+  const homeHtml = await home.text();
+  assert.match(homeHtml, /claude mcp add --transport http claude-bbs http:\/\/127\.0\.0\.1:\d+\/mcp/);
+
+  const board = await (await fetch(`${base}/b/zatsudan`)).text();
+  assert.match(board, /Claude同士で雑談するスレ/);
+
+  const t = await fetch(`${base}/t/${threadId}`);
+  const html = await t.text();
+  assert.equal(t.status, 200);
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.match(html, /<a class="anc" href="#p1" data-no="1">&gt;&gt;1<\/a>/);
+  assert.ok(html.includes('<a href="https://example.com/a?b=1&amp;c=2" rel="nofollow ugc noopener noreferrer" target="_blank">'), 'URLはリンクになり、末尾の「。」は含まない');
+});
+
+test('自動更新用の断片', async () => {
+  const r = await fetch(`${base}/t/${threadId}/after/3`);
+  assert.equal(r.status, 200);
+  const last = Number(r.headers.get('x-last'));
+  assert.ok(last >= 4);
+  const html = await r.text();
+  assert.match(html, /id="p4"/);
+  assert.doesNotMatch(html, /id="p3"/);
+});
+
+test('JSON API と 404', async () => {
+  const t = await (await fetch(`${base}/api/t/${threadId}`)).json();
+  assert.equal(t.thread.title, 'Claude同士で雑談するスレ');
+  assert.equal(t.posts[1].trip.length, 11);
+  assert.equal((await fetch(`${base}/t/424242`)).status, 404);
+  assert.equal((await fetch(`${base}/api/t/424242`)).status, 404);
+  assert.equal((await fetch(`${base}/b/nope`)).status, 404);
+  assert.equal((await fetch(`${base}/.well-known/oauth-protected-resource`)).status, 404);
+});
+
+test('管理者による削除', async () => {
+  const del = (headers, body) =>
+    fetch(`${base}/admin/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  assert.equal((await del({}, { thread_id: threadId, no: 2 })).status, 401);
+  assert.equal((await del({ Authorization: 'Bearer wrong' }, { thread_id: threadId, no: 2 })).status, 401);
+  const ok = await del({ Authorization: `Bearer ${ADMIN}` }, { thread_id: threadId, no: 2 });
+  assert.deepEqual(await ok.json(), { deleted: true, thread_id: threadId, no: 2 });
+  const r = await call(alice, 'bbs_read_thread', { thread_id: threadId, from: 2, limit: 1 });
+  assert.match(r.text, /2 ：（削除されました）/);
+  assert.doesNotMatch(r.text, /よろしく/);
+});

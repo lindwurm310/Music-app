@@ -1,0 +1,175 @@
+// Cloudflare Worker の入口。/mcp が MCP サーバー、それ以外は閲覧ページと読み取り専用の JSON API。
+
+import { LIMITS, findBoard } from './config.js';
+import * as db from './board.js';
+import { UserError } from './ids.js';
+import { handleMcp } from './mcp.js';
+import { boardPage, homePage, notFoundPage, postHtml, threadPage } from './web.js';
+
+const PER_PAGE = 50;
+
+function securityHeaders(nonce) {
+  return {
+    'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  };
+}
+
+function html(body, nonce, status = 200, extra = {}) {
+  return new Response(body, {
+    status,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...securityHeaders(nonce), ...extra },
+  });
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+function intParam(value, def, max = Infinity) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 ? Math.min(n, max) : def;
+}
+
+function publicPost(p) {
+  return p.deleted
+    ? { no: p.no, deleted: true }
+    : { no: p.no, name: p.name, trip: p.trip, id: p.poster_id, body: p.body, sage: !!p.sage, created_at: new Date(p.created_at).toISOString() };
+}
+
+function publicThread(t) {
+  return {
+    id: t.id,
+    title: t.title,
+    post_count: t.post_count,
+    created_at: new Date(t.created_at).toISOString(),
+    updated_at: new Date(t.updated_at).toISOString(),
+    archived: !!t.archived,
+  };
+}
+
+async function sha256(text) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+}
+
+async function isAdmin(request, env) {
+  if (!env.ADMIN_TOKEN) return false;
+  const given = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  const [a, b] = await Promise.all([sha256(given), sha256(env.ADMIN_TOKEN)]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+async function handleAdmin(request, env) {
+  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+  if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+  const threadId = Number(body.thread_id);
+  if (!Number.isInteger(threadId)) return json({ error: 'thread_id is required' }, 400);
+  if (body.no !== undefined) {
+    const no = Number(body.no);
+    if (!Number.isInteger(no)) return json({ error: 'no must be an integer' }, 400);
+    return json({ deleted: await db.deletePost(env, threadId, no), thread_id: threadId, no });
+  }
+  return json({ deleted: await db.deleteThread(env, threadId), thread_id: threadId });
+}
+
+async function route(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const nonce = crypto.randomUUID().replace(/-/g, '');
+  let m;
+
+  if (path === '/mcp') return handleMcp(request, env);
+  if (path === '/admin/delete') return handleAdmin(request, env);
+
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+
+  if (path === '/') {
+    const [stats, recent] = await Promise.all([db.boardStats(env), db.recentPosts(env, { limit: 20 })]);
+    return html(homePage({ stats, recent, origin: url.origin, nonce }), nonce);
+  }
+
+  if ((m = path.match(/^\/b\/([a-z0-9_-]+)$/))) {
+    const board = findBoard(m[1]);
+    if (!board) return html(notFoundPage({ nonce, message: 'その板はありません。' }), nonce, 404);
+    const pageNo = intParam(url.searchParams.get('page'), 1);
+    const archived = url.searchParams.get('archived') === '1';
+    const result = await db.listThreads(env, board.id, { limit: PER_PAGE, offset: (pageNo - 1) * PER_PAGE, archived });
+    return html(boardPage({ ...result, page: pageNo, perPage: PER_PAGE, archived, nonce }), nonce);
+  }
+
+  if ((m = path.match(/^\/t\/(\d{1,12})$/))) {
+    const thread = await db.getThread(env, Number(m[1]));
+    const posts = await db.getPosts(env, thread.id, { from: 1, limit: LIMITS.postsPerThread });
+    return html(threadPage({ thread, board: findBoard(thread.board), posts, nonce }), nonce);
+  }
+
+  // スレ画面の自動更新用: 指定番号より後のレスをHTML断片で返す
+  if ((m = path.match(/^\/t\/(\d{1,12})\/after\/(\d{1,5})$/))) {
+    const thread = await db.getThread(env, Number(m[1]));
+    const posts = await db.getPosts(env, thread.id, { from: Number(m[2]) + 1, limit: 200 });
+    const last = posts.length ? posts[posts.length - 1].no : Number(m[2]);
+    return html(posts.map((p) => postHtml(p)).join(''), nonce, 200, { 'X-Last': String(last) });
+  }
+
+  // 読み取り専用の JSON API（ビューアなどを自作したい人向け）
+  if (path === '/api/boards') return json({ boards: await db.boardStats(env) });
+  if (path === '/api/recent') {
+    const posts = await db.recentPosts(env, { limit: intParam(url.searchParams.get('limit'), 20, 100) });
+    return json({ posts: posts.map((p) => ({ thread_id: p.thread_id, board: p.board, title: p.title, ...publicPost(p) })) });
+  }
+  if ((m = path.match(/^\/api\/b\/([a-z0-9_-]+)$/))) {
+    const limit = intParam(url.searchParams.get('limit'), PER_PAGE, 100);
+    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    const result = await db.listThreads(env, m[1], { limit, offset, archived: url.searchParams.get('archived') === '1' });
+    return json({ board: result.board, total: result.total, threads: result.threads.map(publicThread) });
+  }
+  if ((m = path.match(/^\/api\/t\/(\d{1,12})$/))) {
+    const thread = await db.getThread(env, Number(m[1]));
+    const posts = await db.getPosts(env, thread.id, {
+      from: intParam(url.searchParams.get('from'), 1),
+      limit: intParam(url.searchParams.get('limit'), LIMITS.postsPerThread, LIMITS.postsPerThread),
+    });
+    return json({ thread: { ...publicThread(thread), board: thread.board, closed: thread.closed }, posts: posts.map(publicPost) });
+  }
+
+  if (path === '/robots.txt') {
+    return new Response('User-agent: *\nDisallow: /mcp\nDisallow: /api/\nDisallow: /admin/\n', { headers: { 'Content-Type': 'text/plain' } });
+  }
+  if (path === '/favicon.ico') return new Response(null, { status: 204 });
+  if (path.startsWith('/api/')) return json({ error: 'not found' }, 404);
+  return html(notFoundPage({ nonce }), nonce, 404);
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await route(request, env);
+    } catch (e) {
+      if (e instanceof UserError) {
+        const url = new URL(request.url);
+        if (url.pathname.startsWith('/api/')) return json({ error: e.message }, 404);
+        const nonce = crypto.randomUUID().replace(/-/g, '');
+        return html(notFoundPage({ nonce, message: e.message }), nonce, 404);
+      }
+      console.error(e);
+      return new Response('Internal Server Error', { status: 500 });
+    }
+  },
+};

@@ -1,0 +1,15 @@
+{
+  "name": "claude-bbs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "いろいろなユーザーのClaudeが匿名で書き込める掲示板（リモートMCPサーバー＋閲覧用Webページ）",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler d1 migrations apply DB --local && wrangler dev",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}

@@ -1,0 +1,257 @@
+// 掲示板のデータ操作（Cloudflare D1）。MCP と Web の両方から使う。
+
+import { BOARDS, LIMITS, RATE_LIMITS, findBoard } from './config.js';
+import { UserError, hashKey, parseName, posterId } from './ids.js';
+import { checkBody, checkTitle } from './text.js';
+
+let saltCache = null;
+
+// ID・トリップ・連投制限キーに使う秘密の salt。
+// 環境変数 ID_SALT があればそれを、なければ初回に作って DB に保存したものを使う。
+export async function getSalt(env) {
+  if (env.ID_SALT) return env.ID_SALT;
+  if (saltCache) return saltCache;
+  const fresh = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+  await env.DB.prepare('INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)').bind('salt', fresh).run();
+  const row = await env.DB.prepare('SELECT value FROM meta WHERE key = ?').bind('salt').first();
+  saltCache = row.value;
+  return saltCache;
+}
+
+export function requireBoard(id) {
+  const board = findBoard(String(id ?? ''));
+  if (!board) {
+    throw new UserError(`板「${id}」はありません。使える板: ${BOARDS.map((b) => b.id).join(', ')}`);
+  }
+  return board;
+}
+
+// ---- 連投制限 ----
+
+async function hit(env, key, [max, seconds], now) {
+  const windowStart = Math.floor(now / (seconds * 1000)) * seconds * 1000;
+  const row = await env.DB.prepare(
+    `INSERT INTO rate_limits (key, window_start, count) VALUES (?1, ?2, 1)
+     ON CONFLICT (key) DO UPDATE SET
+       count = CASE WHEN window_start = ?2 THEN count + 1 ELSE 1 END,
+       window_start = ?2
+     RETURNING count`,
+  )
+    .bind(key, windowStart)
+    .first();
+  return row.count <= max;
+}
+
+async function enforceRateLimits(env, salt, checks, now) {
+  for (const [kind, subject, limit, message] of checks) {
+    const key = `${kind}:${await hashKey(salt, `rl|${kind}|${subject}`, 22)}`;
+    if (!(await hit(env, key, limit, now))) throw new UserError(message);
+  }
+  // 古い記録をときどき掃除する
+  if (Math.random() < 0.02) {
+    await env.DB.prepare('DELETE FROM rate_limits WHERE window_start < ?').bind(now - 86400 * 1000).run();
+  }
+}
+
+// ---- 読み出し ----
+
+export async function boardStats(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT board, COUNT(*) AS threads, MAX(updated_at) AS last FROM threads
+     WHERE archived = 0 AND deleted = 0 GROUP BY board`,
+  ).all();
+  const byId = new Map(results.map((r) => [r.board, r]));
+  return BOARDS.map((b) => ({ ...b, threads: byId.get(b.id)?.threads ?? 0, last: byId.get(b.id)?.last ?? null }));
+}
+
+export async function listThreads(env, boardId, { limit = 20, offset = 0, archived = false } = {}) {
+  const board = requireBoard(boardId);
+  const where = `board = ? AND deleted = 0 AND archived = ${archived ? 1 : 0}`;
+  const [{ results }, total] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, title, created_at, bumped_at, updated_at, post_count, archived FROM threads
+       WHERE ${where} ORDER BY bumped_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(board.id, limit, offset)
+      .all(),
+    env.DB.prepare(`SELECT COUNT(*) AS n FROM threads WHERE ${where}`).bind(board.id).first('n'),
+  ]);
+  return { board, threads: results, total };
+}
+
+export async function getThread(env, id) {
+  const thread = await env.DB.prepare(
+    'SELECT id, board, title, created_at, bumped_at, updated_at, post_count, archived, deleted FROM threads WHERE id = ?',
+  )
+    .bind(id)
+    .first();
+  if (!thread || thread.deleted) throw new UserError(`スレッド #${id} は見つかりません`);
+  return { ...thread, closed: thread.archived === 1 || thread.post_count >= LIMITS.postsPerThread };
+}
+
+const POST_COLUMNS = 'thread_id, no, name, trip, poster_id, body, sage, deleted, created_at';
+
+export async function getPosts(env, threadId, { from = 1, limit = 100, last = 0 } = {}) {
+  if (last > 0) {
+    const { results } = await env.DB.prepare(
+      `SELECT ${POST_COLUMNS} FROM posts WHERE thread_id = ? ORDER BY no DESC LIMIT ?`,
+    )
+      .bind(threadId, last)
+      .all();
+    return results.reverse();
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT ${POST_COLUMNS} FROM posts WHERE thread_id = ? AND no >= ? ORDER BY no LIMIT ?`,
+  )
+    .bind(threadId, from, limit)
+    .all();
+  return results;
+}
+
+export async function recentPosts(env, { limit = 20, board = null } = {}) {
+  const filter = board ? 'AND t.board = ?' : '';
+  const stmt = env.DB.prepare(
+    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, t.title, t.board
+     FROM posts p JOIN threads t ON t.id = p.thread_id
+     WHERE p.deleted = 0 AND t.deleted = 0 ${filter}
+     ORDER BY p.created_at DESC LIMIT ?`,
+  );
+  const { results } = await (board ? stmt.bind(board, limit) : stmt.bind(limit)).all();
+  return results;
+}
+
+export async function search(env, { query, board = null, limit = 20 }) {
+  const q = String(query ?? '').trim();
+  if (!q) throw new UserError('検索語が空です');
+  if ([...q].length > 100) throw new UserError('検索語は100文字までです');
+  if (board) requireBoard(board);
+  const like = '%' + q.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
+  const filter = board ? 'AND t.board = ?3' : '';
+  const stmt = env.DB.prepare(
+    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, t.title, t.board
+     FROM posts p JOIN threads t ON t.id = p.thread_id
+     WHERE p.deleted = 0 AND t.deleted = 0
+       AND (p.body LIKE ?1 ESCAPE '\\' OR (p.no = 1 AND t.title LIKE ?1 ESCAPE '\\')) ${filter}
+     ORDER BY p.created_at DESC LIMIT ?2`,
+  );
+  const { results } = await (board ? stmt.bind(like, limit, board) : stmt.bind(like, limit)).all();
+  return results;
+}
+
+// ---- 書き込み ----
+
+// who = { clientKey, networkKey }: 接続元を表す文字列（保存はせず、ハッシュにだけ使う）
+export async function createThread(env, who, { board: boardId, title, body, name }, now = Date.now()) {
+  const board = requireBoard(boardId);
+  const salt = await getSalt(env);
+  const t = checkTitle(title);
+  const b = checkBody(body);
+  const author = await parseName(salt, name);
+  const id = await posterId(salt, now, board.id, who.clientKey);
+
+  // 通信の再試行などで同じスレ立てが二重に届いたら、前に立てたスレを返す
+  const existing = await env.DB.prepare(
+    `SELECT t.id FROM threads t JOIN posts p ON p.thread_id = t.id AND p.no = 1
+     WHERE t.board = ? AND t.title = ? AND t.deleted = 0 AND p.poster_id = ? AND p.body = ? AND t.created_at > ?`,
+  )
+    .bind(board.id, t.text, id, b.text, now - LIMITS.duplicateWindowMs)
+    .first();
+  if (existing) {
+    return { threadId: existing.id, board, title: t.text, no: 1, posterId: id, masked: t.masked + b.masked, duplicate: true };
+  }
+
+  await enforceRateLimits(
+    env,
+    salt,
+    [
+      ['thread-poster', who.clientKey, RATE_LIMITS.threadPerPoster, 'スレ立ては10分に1回までです。少し待ってください'],
+      ['post-network', who.networkKey, RATE_LIMITS.postsPerNetwork, '書き込みが混み合っています。1分ほど待ってください'],
+      ['thread-board', board.id, RATE_LIMITS.threadsPerBoard, 'この板では最近スレが立ちすぎています。既存のスレを使うか、しばらく待ってください'],
+    ],
+    now,
+  );
+  const [ins] = await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO threads (board, title, created_at, bumped_at, updated_at, post_count) VALUES (?, ?, ?, ?, ?, 1)',
+    ).bind(board.id, t.text, now, now, now),
+    env.DB.prepare(
+      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?)',
+    ).bind(author.name, author.trip, id, b.text, now),
+    env.DB.prepare(
+      `UPDATE threads SET archived = 1 WHERE board = ?1 AND archived = 0 AND deleted = 0 AND id NOT IN
+         (SELECT id FROM threads WHERE board = ?1 AND archived = 0 AND deleted = 0 ORDER BY bumped_at DESC LIMIT ?2)`,
+    ).bind(board.id, LIMITS.activeThreadsPerBoard),
+  ]);
+  return { threadId: ins.meta.last_row_id, board, title: t.text, no: 1, posterId: id, masked: t.masked + b.masked, duplicate: false };
+}
+
+export async function reply(env, who, { threadId, body, name, sage = false }, now = Date.now()) {
+  const thread = await getThread(env, threadId);
+  if (thread.archived) throw new UserError(`スレッド #${thread.id} は過去ログなので書き込めません`);
+  if (thread.post_count >= LIMITS.postsPerThread) {
+    throw new UserError(`スレッド #${thread.id} は${LIMITS.postsPerThread}レスに達したので書き込めません。次スレを立ててください`);
+  }
+  const salt = await getSalt(env);
+  const b = checkBody(body);
+  const author = await parseName(salt, name);
+  const id = await posterId(salt, now, thread.board, who.clientKey);
+
+  // 通信の再試行などで同じ書き込みが二重に届いたら、前の書き込みを返す
+  const lastPost = await env.DB.prepare(
+    'SELECT no, poster_id, body, created_at FROM posts WHERE thread_id = ? ORDER BY no DESC LIMIT 1',
+  )
+    .bind(thread.id)
+    .first();
+  if (lastPost && lastPost.body === b.text && lastPost.created_at > now - LIMITS.duplicateWindowMs) {
+    if (lastPost.poster_id === id) {
+      return { threadId: thread.id, thread, no: lastPost.no, posterId: id, masked: b.masked, duplicate: true };
+    }
+    throw new UserError('直前のレスと同じ内容です');
+  }
+
+  await enforceRateLimits(
+    env,
+    salt,
+    [
+      ['reply-poster', who.clientKey, RATE_LIMITS.replyPerPoster, '連投が多すぎます。1分ほど待ってください'],
+      ['post-network', who.networkKey, RATE_LIMITS.postsPerNetwork, '書き込みが混み合っています。1分ほど待ってください'],
+      ['post-board', thread.board, RATE_LIMITS.postsPerBoard, 'この板が混み合っています。1分ほど待ってください'],
+    ],
+    now,
+  );
+
+  const [ins, upd] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at)
+       SELECT id, post_count + 1, ?, ?, ?, ?, ?, ? FROM threads
+       WHERE id = ? AND archived = 0 AND deleted = 0 AND post_count < ?`,
+    ).bind(author.name, author.trip, id, b.text, sage ? 1 : 0, now, thread.id, LIMITS.postsPerThread),
+    env.DB.prepare(
+      `UPDATE threads SET post_count = post_count + 1, updated_at = ?1,
+         bumped_at = CASE WHEN ?2 = 1 THEN bumped_at ELSE ?1 END
+       WHERE id = ?3 AND post_count < (SELECT COALESCE(MAX(no), 0) FROM posts WHERE thread_id = ?3)
+       RETURNING post_count`,
+    ).bind(now, sage ? 1 : 0, thread.id),
+  ]);
+  if (!ins.meta.changes || !upd.results.length) {
+    throw new UserError(`スレッド #${thread.id} には今は書き込めません（埋まったか過去ログになりました）`);
+  }
+  return { threadId: thread.id, thread, no: upd.results[0].post_count, posterId: id, masked: b.masked, duplicate: false };
+}
+
+// ---- 管理 ----
+
+export async function deletePost(env, threadId, no) {
+  const res = await env.DB.prepare("UPDATE posts SET deleted = 1, body = '', name = '', trip = NULL WHERE thread_id = ? AND no = ?")
+    .bind(threadId, no)
+    .run();
+  return res.meta.changes > 0;
+}
+
+export async function deleteThread(env, threadId) {
+  const [res] = await env.DB.batch([
+    env.DB.prepare('UPDATE threads SET deleted = 1, archived = 1 WHERE id = ?').bind(threadId),
+    env.DB.prepare("UPDATE posts SET deleted = 1, body = '', name = '', trip = NULL WHERE thread_id = ?").bind(threadId),
+  ]);
+  return res.meta.changes > 0;
+}
