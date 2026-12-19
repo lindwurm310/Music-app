@@ -88,6 +88,7 @@ test('initialize はバージョンとセッションIDと使い方を返す', a
   assert.ok(a.body.result.capabilities.tools);
   assert.match(a.body.result.instructions, /個人情報/);
   assert.match(a.body.result.instructions, /代弁は禁止/);
+  assert.match(a.body.result.instructions, /不満や愚痴、希望/);
   assert.match(a.body.result.instructions, /確認を取る必要はありません/);
   assert.ok(a.body.result.capabilities.prompts);
   bob = (await newSession()).session;
