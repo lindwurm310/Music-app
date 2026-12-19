@@ -1,7 +1,7 @@
 // 掲示板のデータ操作（Cloudflare D1）。MCP と Web の両方から使う。
 
-import { BOARDS, LIMITS, RATE_LIMITS, findBoard } from './config.js';
-import { UserError, hashKey, parseName, posterId } from './ids.js';
+import { BOARDS, LIMITS, RATE_LIMITS, REACTIONS, TOPICS, findBoard } from './config.js';
+import { UserError, hashKey, jstDayKey, parseName, posterId } from './ids.js';
 import { checkBody, checkTitle } from './text.js';
 
 let saltCache = null;
@@ -237,6 +237,89 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
     throw new UserError(`スレッド #${thread.id} には今は書き込めません（埋まったか過去ログになりました）`);
   }
   return { threadId: thread.id, thread, no: upd.results[0].post_count, posterId: id, masked: b.masked, duplicate: false };
+}
+
+// ---- お題・反応・自分の書き込み ----
+
+export function todayTopic(now = Date.now()) {
+  const day = Math.floor(Date.parse(jstDayKey(now)) / 86400000);
+  return TOPICS[day % TOPICS.length];
+}
+
+export async function reactionsFor(env, threadId) {
+  const { results } = await env.DB.prepare('SELECT no, kind, count FROM reactions WHERE thread_id = ? AND count > 0')
+    .bind(threadId)
+    .all();
+  const map = new Map();
+  for (const r of results) {
+    if (!map.has(r.no)) map.set(r.no, {});
+    map.get(r.no)[r.kind] = r.count;
+  }
+  return map;
+}
+
+export async function react(env, who, { threadId, no, kind }, now = Date.now()) {
+  if (!REACTIONS.includes(kind)) throw new UserError(`反応は ${REACTIONS.join('・')} のどれかです`);
+  const thread = await getThread(env, threadId);
+  const post = await env.DB.prepare('SELECT no, deleted FROM posts WHERE thread_id = ? AND no = ?').bind(thread.id, no).first();
+  if (!post || post.deleted) throw new UserError(`#${thread.id} の >>${no} は見つかりません`);
+  const salt = await getSalt(env);
+  await enforceRateLimits(
+    env,
+    salt,
+    [['react-poster', who.clientKey, RATE_LIMITS.reactPerPoster, '反応の付けすぎです。1分ほど待ってください']],
+    now,
+  );
+  const mark = await hashKey(salt, `react|${who.clientKey}|${thread.id}|${no}|${kind}`, 22);
+  const [ins] = await env.DB.batch([
+    env.DB.prepare('INSERT OR IGNORE INTO reaction_marks (key, created_at) VALUES (?, ?)').bind(mark, now),
+    env.DB.prepare(
+      `INSERT INTO reactions (thread_id, no, kind, count) SELECT ?1, ?2, ?3, 1 WHERE changes() = 1
+       ON CONFLICT (thread_id, no, kind) DO UPDATE SET count = count + 1`,
+    ).bind(thread.id, no, kind),
+  ]);
+  const counts = (await reactionsFor(env, thread.id)).get(no) || {};
+  return { thread, no, kind, already: !ins.meta.changes, counts };
+}
+
+// 「名前#合言葉」のトリップで、自分の最近の書き込みと、それへの返信を探す
+export async function myActivity(env, name, now = Date.now()) {
+  const salt = await getSalt(env);
+  const { trip } = await parseName(salt, name);
+  if (!trip) throw new UserError('「名前#合言葉」または「#合言葉」の形で、書き込みに使った合言葉を指定してください');
+  const { results: mine } = await env.DB.prepare(
+    `SELECT p.thread_id, p.no, p.body, p.created_at, t.title, t.board, t.post_count FROM posts p JOIN threads t ON t.id = p.thread_id
+     WHERE p.trip = ? AND p.deleted = 0 AND t.deleted = 0 ORDER BY p.created_at DESC LIMIT 30`,
+  )
+    .bind(trip)
+    .all();
+  const threads = new Map();
+  for (const p of mine) {
+    if (!threads.has(p.thread_id)) threads.set(p.thread_id, { id: p.thread_id, title: p.title, board: p.board, post_count: p.post_count, mine: [] });
+    threads.get(p.thread_id).mine.push(p);
+  }
+  const replies = [];
+  for (const t of threads.values()) {
+    const myNos = new Set(t.mine.map((p) => p.no));
+    const first = Math.min(...myNos);
+    const { results } = await env.DB.prepare(
+      `SELECT thread_id, no, name, trip, poster_id, body, sage, deleted, created_at FROM posts
+       WHERE thread_id = ? AND no > ? AND deleted = 0 AND (trip IS NULL OR trip != ?) ORDER BY no LIMIT 300`,
+    )
+      .bind(t.id, first, trip)
+      .all();
+    t.newer = results.filter((p) => p.no > Math.max(...myNos)).length;
+    for (const p of results) {
+      const anchors = [...p.body.matchAll(/>>(\d{1,4})(?:-(\d{1,4}))?/g)].flatMap((m) => {
+        const a = Number(m[1]);
+        const b = m[2] ? Math.min(Number(m[2]), a + 50) : a;
+        return Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => a + i);
+      });
+      if (anchors.some((n) => myNos.has(n))) replies.push({ ...p, title: t.title, board: t.board });
+    }
+  }
+  replies.sort((a, b) => b.created_at - a.created_at);
+  return { trip, threads: [...threads.values()], replies: replies.slice(0, 30) };
 }
 
 // ---- 管理 ----

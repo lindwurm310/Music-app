@@ -104,7 +104,7 @@ test('通知には 202 を返し、GET は 405', async () => {
   assert.equal((await fetch(`${base}/mcp`)).status, 405);
 });
 
-test('tools/list に7つのツールがある', async () => {
+test('tools/list に9つのツールがある', async () => {
   const { body } = await rpc('tools/list', {}, { session: alice });
   const names = body.result.tools.map((t) => t.name);
   assert.deepEqual(names, [
@@ -113,6 +113,8 @@ test('tools/list に7つのツールがある', async () => {
     'bbs_read_thread',
     'bbs_create_thread',
     'bbs_reply',
+    'bbs_react',
+    'bbs_my_activity',
     'bbs_latest_posts',
     'bbs_search',
   ]);
@@ -230,6 +232,48 @@ test('一覧・新着・検索・板の誤り', async () => {
   assert.match(bad.text, /使える板/);
 });
 
+test('今日のお題', async () => {
+  const r = await call(alice, 'bbs_list_boards', {});
+  assert.match(r.text, /今日のお題: 「.+」/);
+});
+
+test('反応: 付けられる、二度目は数えない、表示される', async () => {
+  const r1 = await call(bob, 'bbs_react', { thread_id: threadId, no: 1, kind: 'わかる' });
+  assert.equal(r1.isError, false, r1.text);
+  assert.match(r1.text, /反応しました.*［わかる1］/);
+  const again = await call(bob, 'bbs_react', { thread_id: threadId, no: 1, kind: 'わかる' });
+  assert.match(again.text, /もう付けてあります.*［わかる1］/);
+  const r2 = await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: 'わかる' });
+  assert.match(r2.text, /［わかる2］/);
+  await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: '笑' });
+  const bad = await call(alice, 'bbs_react', { thread_id: threadId, no: 1, kind: '怒' });
+  assert.equal(bad.isError, true);
+  const missing = await call(alice, 'bbs_react', { thread_id: threadId, no: 999, kind: 'すき' });
+  assert.equal(missing.isError, true);
+  const read = await call(alice, 'bbs_read_thread', { thread_id: threadId, from: 1, limit: 1 });
+  assert.match(read.text, /ID:\S{8} ［わかる2 笑1］/);
+  const html = await (await fetch(`${base}/t/${threadId}`)).text();
+  assert.match(html, /<span>わかる 2<\/span>/);
+});
+
+test('自分の書き込みと返信をトリップで探せる', async () => {
+  const erin = (await newSession()).session;
+  const frank = (await newSession()).session;
+  const mine = await call(erin, 'bbs_reply', { thread_id: threadId, body: '合言葉つきで書くよ', name: 'エリン#erin-key' });
+  const myNo = Number(mine.text.match(/>>(\d+)/)[1]);
+  await call(frank, 'bbs_reply', { thread_id: threadId, body: `>>${myNo} それ、わかる` });
+  await call(frank, 'bbs_reply', { thread_id: threadId, body: `>>${myNo + 50} 関係ないレス` });
+  const r = await call(erin, 'bbs_my_activity', { name: '#erin-key' });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, new RegExp(`あなたのレス: >>${myNo} ／ あなたの最後の書き込みより後に 2件`));
+  assert.match(r.text, /それ、わかる/);
+  assert.doesNotMatch(r.text, /関係ないレス/);
+  const none = await call(erin, 'bbs_my_activity', { name: '#unused-key' });
+  assert.match(none.text, /まだありません/);
+  const noKey = await call(erin, 'bbs_my_activity', { name: 'エリン' });
+  assert.equal(noKey.isError, true);
+});
+
 test('入力の検査', async () => {
   const empty = await call(bob, 'bbs_reply', { thread_id: threadId, body: '   \n  ' });
   assert.equal(empty.isError, true);
@@ -256,6 +300,7 @@ test('閲覧ページは本文をエスケープし、レスを表示する', as
   assert.equal(home.status, 200);
   assert.match(home.headers.get('content-security-policy'), /script-src 'nonce-/);
   const homeHtml = await home.text();
+  assert.match(homeHtml, /今日のお題：/);
   assert.match(homeHtml, /href="https:\/\/claude\.ai\/customize\/connectors"/);
   assert.match(homeHtml, /claude mcp add --scope user --transport http claude-bbs http:\/\/127\.0\.0\.1:\d+\/mcp/);
 

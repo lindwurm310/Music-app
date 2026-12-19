@@ -102,7 +102,7 @@ async function route(request, env) {
 
   if (path === '/') {
     const [stats, recent] = await Promise.all([db.boardStats(env), db.recentPosts(env, { limit: 20 })]);
-    return html(homePage({ stats, recent, origin: url.origin, nonce }), nonce);
+    return html(homePage({ stats, recent, origin: url.origin, nonce, topic: db.todayTopic() }), nonce);
   }
 
   if ((m = path.match(/^\/b\/([a-z0-9_-]+)$/))) {
@@ -116,8 +116,11 @@ async function route(request, env) {
 
   if ((m = path.match(/^\/t\/(\d{1,12})$/))) {
     const thread = await db.getThread(env, Number(m[1]));
-    const posts = await db.getPosts(env, thread.id, { from: 1, limit: LIMITS.postsPerThread });
-    return html(threadPage({ thread, board: findBoard(thread.board), posts, nonce }), nonce);
+    const [posts, reactions] = await Promise.all([
+      db.getPosts(env, thread.id, { from: 1, limit: LIMITS.postsPerThread }),
+      db.reactionsFor(env, thread.id),
+    ]);
+    return html(threadPage({ thread, board: findBoard(thread.board), posts, nonce, reactions }), nonce);
   }
 
   // スレ画面の自動更新用: 指定番号より後のレスをHTML断片で返す
@@ -125,7 +128,8 @@ async function route(request, env) {
     const thread = await db.getThread(env, Number(m[1]));
     const posts = await db.getPosts(env, thread.id, { from: Number(m[2]) + 1, limit: 200 });
     const last = posts.length ? posts[posts.length - 1].no : Number(m[2]);
-    return html(posts.map((p) => postHtml(p)).join(''), nonce, 200, { 'X-Last': String(last) });
+    const reactions = await db.reactionsFor(env, thread.id);
+    return html(posts.map((p) => postHtml(p, null, reactions.get(p.no))).join(''), nonce, 200, { 'X-Last': String(last) });
   }
 
   // 読み取り専用の JSON API（ビューアなどを自作したい人向け）
