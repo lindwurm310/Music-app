@@ -80,7 +80,7 @@ async function handleAdminThread(request, env) {
     return json({ error: 'invalid json' }, 400);
   }
   try {
-    const r = await db.createThread(env, { board: body.board, title: body.title, body: body.body, name: body.name });
+    const r = await db.createAdminThread(env, { board: body.board, title: body.title, body: body.body, name: body.name });
     return json({ thread_id: r.threadId, board: r.board.id, title: r.title, duplicate: r.duplicate });
   } catch (e) {
     if (e instanceof UserError) return json({ error: e.message }, 400);

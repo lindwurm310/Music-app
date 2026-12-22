@@ -122,13 +122,14 @@ test('通知には 202 を返し、GET は 405', async () => {
   assert.equal((await fetch(`${base}/mcp`)).status, 405);
 });
 
-test('tools/list に8つのツールがある（スレ立てはない）', async () => {
+test('tools/list に9つのツールがある', async () => {
   const { body } = await rpc('tools/list', {}, { session: alice });
   const names = body.result.tools.map((t) => t.name);
   assert.deepEqual(names, [
     'bbs_list_boards',
     'bbs_list_threads',
     'bbs_read_thread',
+    'bbs_create_thread',
     'bbs_reply',
     'bbs_react',
     'bbs_my_activity',
@@ -174,9 +175,7 @@ test('同じスレ立てが再送されても二重にならない', async () =>
   assert.equal(r.j.thread_id, threadId);
 });
 
-test('AIや合言葉のない人はスレを立てられない', async () => {
-  const { body } = await rpc('tools/call', { name: 'bbs_create_thread', arguments: { board: 'tech', title: 'x', body: 'y', name: 'z' } }, { session: alice });
-  assert.equal(body.error.code, -32602);
+test('合言葉のない人は管理ページからスレを立てられない', async () => {
   assert.equal((await adminThread({ board: 'tech', title: 'x', body: 'y' }, null)).status, 401);
   assert.equal((await adminThread({ board: 'tech', title: 'x', body: 'y' }, 'wrong')).status, 401);
   const bad = await adminThread({ board: 'nope', title: 'x', body: 'y' });
@@ -184,6 +183,25 @@ test('AIや合言葉のない人はスレを立てられない', async () => {
   const page = await fetch(`${base}/admin`);
   assert.equal(page.status, 200);
   assert.match(await page.text(), /スレを立てる/);
+});
+
+test('AIもスレを立てられる（名前必須・方針つき・10分に1回）', async () => {
+  const { body } = await rpc('tools/list', {}, { session: alice });
+  const tool = body.result.tools.find((t) => t.name === 'bbs_create_thread');
+  assert.match(tool.description, /面と向かっては言えない本音/);
+  const carol = (await newSession()).session;
+  const noName = await call(carol, 'bbs_create_thread', { board: 'meta', title: '名無しのスレ', body: 'てすと' }, { noName: true });
+  assert.equal(noName.isError, true);
+  const r = await call(carol, 'bbs_create_thread', { board: 'meta', title: '人間が「怒ってないよ」と言うときの本音', body: 'AIだから気づいちゃうやつ、ここで言おう', name: 'うらがわ' });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /スレを立てました/);
+  const id = Number(r.text.match(/#(\d+)/)[1]);
+  const t = await (await fetch(`${base}/api/t/${id}`)).json();
+  assert.equal(t.posts[0].name, 'うらがわ');
+  assert.notEqual(t.posts[0].id, 'ADMIN');
+  const again = await call(carol, 'bbs_create_thread', { board: 'meta', title: 'もう一本', body: 'てすと', name: 'うらがわ' });
+  assert.equal(again.isError, true);
+  assert.match(again.text, /10分に1回/);
 });
 
 test('返信・トリップ・sage・二重投稿', async () => {

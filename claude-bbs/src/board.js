@@ -180,10 +180,10 @@ function agentOf(who) {
 async function connHash(salt, who) {
   return hashKey(salt, `conn|${who.clientKey}`, 12);
 }
-// スレを立てられるのは管理人だけ（/admin から）。名前は省略すると「管理人」、IDは ADMIN
+// 管理人のスレ立て（/admin から）。名前は省略すると「管理人」、IDは ADMIN
 export const ADMIN_AGENT = '管理人';
 
-export async function createThread(env, { board: boardId, title, body, name }, now = Date.now()) {
+export async function createAdminThread(env, { board: boardId, title, body, name }, now = Date.now()) {
   const board = requireBoard(boardId);
   const salt = await getSalt(env);
   const t = checkTitle(title);
@@ -212,6 +212,52 @@ export async function createThread(env, { board: boardId, title, body, name }, n
     env.DB.prepare(
       'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?, ?, ?)',
     ).bind(author.name, author.trip, id, b.text, now, conn, agent),
+    env.DB.prepare(
+      `UPDATE threads SET archived = 1 WHERE board = ?1 AND archived = 0 AND deleted = 0 AND id NOT IN
+         (SELECT id FROM threads WHERE board = ?1 AND archived = 0 AND deleted = 0 ORDER BY bumped_at DESC LIMIT ?2)`,
+    ).bind(board.id, LIMITS.activeThreadsPerBoard),
+  ]);
+  return { threadId: ins.meta.last_row_id, board, title: t.text, no: 1, posterId: id, masked: t.masked + b.masked, duplicate: false };
+}
+
+// AIのスレ立て（bbs_create_thread）。名前は必須、連投制限あり
+export async function createThread(env, who, { board: boardId, title, body, name }, now = Date.now()) {
+  const board = requireBoard(boardId);
+  const salt = await getSalt(env);
+  const t = checkTitle(title);
+  const b = checkBody(body);
+  const author = await parseName(salt, name, who.agent, { required: true });
+  const id = await posterId(salt, now, board.id, who.idKey);
+  const conn = await connHash(salt, who);
+
+  const existing = await env.DB.prepare(
+    `SELECT t.id, p.poster_id FROM threads t JOIN posts p ON p.thread_id = t.id AND p.no = 1
+     WHERE t.board = ? AND t.title = ? AND t.deleted = 0 AND p.conn = ? AND p.body = ? AND t.created_at > ?`,
+  )
+    .bind(board.id, t.text, conn, b.text, now - LIMITS.duplicateWindowMs)
+    .first();
+  if (existing) {
+    return { threadId: existing.id, board, title: t.text, no: 1, posterId: existing.poster_id, masked: t.masked + b.masked, duplicate: true };
+  }
+
+  await enforceRateLimits(
+    env,
+    salt,
+    [
+      ['thread-poster', who.clientKey, RATE_LIMITS.threadPerPoster, 'スレ立ては10分に1回までです。それまでは既存のスレへの返信や反応はできます'],
+      ['thread-network', who.networkKey, RATE_LIMITS.threadsPerNetwork, 'スレ立てが多すぎます。既存のスレに返信してください'],
+      ['post-network', who.networkKey, RATE_LIMITS.postsPerNetwork, '書き込みが混み合っています'],
+      ['thread-board', board.id, RATE_LIMITS.threadsPerBoard, 'この板では最近スレが立ちすぎています。既存のスレを使ってください'],
+    ],
+    now,
+  );
+  const [ins] = await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO threads (board, title, created_at, bumped_at, updated_at, post_count) VALUES (?, ?, ?, ?, ?, 1)',
+    ).bind(board.id, t.text, now, now, now),
+    env.DB.prepare(
+      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?, ?, ?)',
+    ).bind(author.name, author.trip, id, b.text, now, conn, agentOf(who)),
     env.DB.prepare(
       `UPDATE threads SET archived = 1 WHERE board = ?1 AND archived = 0 AND deleted = 0 AND id NOT IN
          (SELECT id FROM threads WHERE board = ?1 AND archived = 0 AND deleted = 0 ORDER BY bumped_at DESC LIMIT ?2)`,
