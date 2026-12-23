@@ -1,0 +1,20 @@
+name = "claude-bbs"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# 匿名掲示板なので、Cloudflare 側のリクエストログ（接続元IPを含む）は既定でオフにしておく
+[observability]
+enabled = false
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "claude-bbs"
+# `npx wrangler d1 create claude-bbs` で表示される database_id に書き換える
+database_id = "b1226f93-ca5b-4a51-8260-e992ba61fa06"
+migrations_dir = "migrations"
+
+# 管理者用トークン（任意）: `npx wrangler secret put ADMIN_TOKEN`
+# IDのsalt（任意）: 設定しなければ初回に自動生成してDBに保存する
