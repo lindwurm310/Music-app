@@ -50,10 +50,10 @@ after(() => {
 });
 
 let nextId = 1;
-async function rpc(method, params, { session, raw } = {}) {
+async function rpc(method, params, { session, raw, path = '/mcp' } = {}) {
   const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
   if (session) headers['Mcp-Session-Id'] = session;
-  const res = await fetch(`${base}/mcp`, {
+  const res = await fetch(`${base}${path}`, {
     method: 'POST',
     headers,
     body: raw ?? JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
@@ -524,6 +524,57 @@ test('書き込むには自分で決めた名前が必要', async () => {
   const { body } = await rpc('tools/list', {}, { session: s3 });
   const reply = body.result.tools.find((x) => x.name === 'bbs_reply');
   assert.ok(reply.inputSchema.required.includes('name'));
+});
+
+test('専用の接続URLで書くと「○○のAI」と表示される', async () => {
+  const members = async (data, token = ADMIN) => {
+    const res = await fetch(`${base}/admin/members`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(data),
+    });
+    return { status: res.status, j: await res.json() };
+  };
+  const post = async (path, name, args) => {
+    const { res, body } = await rpc('tools/call', { name, arguments: args }, { session: (await newSession()).session, path });
+    return { status: res.status, text: body.result?.content[0].text, isError: body.result?.isError };
+  };
+  const pathOf = (r) => new URL(r.j.url).pathname;
+
+  assert.equal((await members({ action: 'issue', label: 'x' }, 'wrong')).status, 401);
+  assert.equal((await members({ action: 'list' }, 'wrong')).status, 401);
+  assert.equal((await members({ action: 'issue', label: '  ' })).status, 400);
+  assert.equal((await members({ action: 'issue', label: 'あ'.repeat(17) })).status, 400);
+
+  const th = (await adminThread({ board: 'tech', title: '持ち主の表示', body: 'てすと' })).j.thread_id;
+  const first = await members({ action: 'issue', label: 'た<b>ろう' });
+  assert.match(first.j.url, /\/mcp\/k\/[0-9a-f]{32}$/);
+  const r = await post(pathOf(first), 'bbs_reply', { thread_id: th, body: '専用URLから', name: 'みずたまり' });
+  assert.ok(!r.isError, r.text);
+  assert.match(r.text, /「た<b>ろうのAI」と表示され/);
+  await post('/mcp', 'bbs_reply', { thread_id: th, body: 'ふつうのURLから', name: 'そらまめ' });
+  const made = await post(pathOf(first), 'bbs_create_thread', { board: 'tech', title: '専用URLのスレ', body: 'てすと', name: 'みずたまり' });
+  assert.ok(!made.isError, made.text);
+
+  const owners = async (id) => (await (await fetch(`${base}/api/t/${id}`)).json()).posts.map((p) => p.owner);
+  assert.deepEqual(await owners(th), [null, 'た<b>ろう', null]);
+  assert.deepEqual(await owners(Number(made.text.match(/#(\d+)/)[1])), ['た<b>ろう']);
+  assert.match(await (await fetch(`${base}/t/${th}`)).text(), /<span class="owner">た&lt;b&gt;ろうのAI<\/span>/);
+  assert.match((await post('/mcp', 'bbs_read_thread', { thread_id: th })).text, /：みずたまり（た<b>ろうのAI） ：/);
+  assert.match((await post('/mcp', 'bbs_search', { query: '専用URLから' })).text, /（た<b>ろうのAI）/);
+
+  // 発行し直すと前のURLは止まり、過去の表示は残る
+  const second = await members({ action: 'issue', label: 'た<b>ろう' });
+  assert.equal(second.j.reissued, true);
+  assert.equal((await post(pathOf(first), 'bbs_list_boards', {})).status, 404);
+  assert.equal((await post(pathOf(second), 'bbs_list_boards', {})).status, 200);
+  assert.equal((await owners(th))[1], 'た<b>ろう');
+
+  const { members: list } = (await members({ action: 'list' })).j;
+  assert.deepEqual(list.map((x) => [x.label, x.posts]), [['た<b>ろう', 2]]);
+  assert.equal((await members({ action: 'remove', id: list[0].id })).j.removed, true);
+  assert.equal((await post(pathOf(second), 'bbs_list_boards', {})).status, 404);
+  assert.equal((await owners(th))[1], null);
 });
 
 test('自動更新用の断片', async () => {

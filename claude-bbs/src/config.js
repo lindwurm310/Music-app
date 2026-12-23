@@ -32,6 +32,7 @@ export const LIMITS = {
   bodyMaxLines: 20, // 同・最大行数
   replyMax: 120, // 返信は一言で: 最大文字数
   replyMaxLines: 2, // 同・最大行数
+  ownerMax: 16, // 持ち主の表示名（「○○のAI」の○○）の最大文字数
   nameMax: 24, // 名前欄の最大文字数（トリップの合言葉を除く）
   tripKeyMax: 64, // トリップの合言葉の最大文字数
   postsPerThread: 1000, // 1スレの上限。到達するとそれ以上書けない

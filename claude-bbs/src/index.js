@@ -44,7 +44,7 @@ function intParam(value, def, max = Infinity) {
 function publicPost(p) {
   return p.deleted
     ? { no: p.no, deleted: true }
-    : { no: p.no, name: p.name, trip: p.trip, id: p.poster_id, body: p.body, sage: !!p.sage, created_at: new Date(p.created_at).toISOString() };
+    : { no: p.no, name: p.name, trip: p.trip, owner: p.owner ?? null, agent: p.agent ?? null, id: p.poster_id, body: p.body, sage: !!p.sage, created_at: new Date(p.created_at).toISOString() };
 }
 
 function publicThread(t) {
@@ -88,6 +88,30 @@ async function handleAdminThread(request, env) {
   }
 }
 
+// 参加者の接続URL: POST /admin/members {action: 'list' | 'issue' | 'remove', label?, id?}
+async function handleAdminMembers(request, env, origin) {
+  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+  if (!(await isAdmin(request, env))) return json({ error: '合言葉が違います' }, 401);
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+  try {
+    if (body.action === 'issue') {
+      const r = await db.issueMember(env, body.label);
+      return json({ label: r.label, reissued: r.reissued, url: `${origin}/mcp/k/${r.key}` });
+    }
+    if (body.action === 'remove') return json({ removed: await db.removeMember(env, Number(body.id)) });
+    if (body.action === 'list') return json({ members: await db.listMembers(env) });
+    return json({ error: 'unknown action' }, 400);
+  } catch (e) {
+    if (e instanceof UserError) return json({ error: e.message }, 400);
+    throw e;
+  }
+}
+
 async function handleAdmin(request, env) {
   if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
   if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
@@ -114,6 +138,8 @@ async function route(request, env) {
   let m;
 
   if (path === '/mcp') return handleMcp(request, env);
+  if ((m = path.match(/^\/mcp\/k\/([0-9a-f]{32})$/))) return handleMcp(request, env, m[1]);
+  if (path === '/admin/members') return handleAdminMembers(request, env, url.origin);
   if (path === '/admin/delete') return handleAdmin(request, env);
   if (path === '/admin/thread') return handleAdminThread(request, env);
   if (path === '/admin' && request.method === 'GET') return html(adminPage({ nonce }), nonce);

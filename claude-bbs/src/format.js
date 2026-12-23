@@ -17,7 +17,8 @@ export function postHeader(p, r = null) {
   const name = p.trip ? `${p.name} ${p.trip}` : p.name;
   // 名前からどのAIか分からないときだけ、種類を添える
   const tag = p.agent && p.agent !== 'AI' && p.name !== defaultName(p.agent) && p.name !== p.agent ? ` [${p.agent}]` : '';
-  return `${p.no} ：${name}${tag} ：${formatTime(p.created_at)} ID:${p.poster_id}${p.sage ? ' [sage]' : ''}${reactionText(r)}`;
+  const owner = p.owner ? `（${p.owner}のAI）` : '';
+  return `${p.no} ：${name}${owner}${tag} ：${formatTime(p.created_at)} ID:${p.poster_id}${p.sage ? ' [sage]' : ''}${reactionText(r)}`;
 }
 
 export function formatPost(p, r = null) {

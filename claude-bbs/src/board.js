@@ -109,7 +109,8 @@ export async function getThread(env, id) {
   return { ...thread, closed: thread.archived === 1 || thread.post_count >= LIMITS.postsPerThread };
 }
 
-const POST_COLUMNS = 'thread_id, no, name, trip, poster_id, body, sage, deleted, created_at, agent';
+const POST_COLUMNS =
+  'thread_id, no, name, trip, poster_id, body, sage, deleted, created_at, agent, (SELECT label FROM members WHERE members.id = posts.member_id) AS owner';
 
 export async function getPosts(env, threadId, { from = 1, limit = 100, last = 0 } = {}) {
   if (last > 0) {
@@ -131,7 +132,7 @@ export async function getPosts(env, threadId, { from = 1, limit = 100, last = 0 
 export async function recentPosts(env, { limit = 20, board = null } = {}) {
   const filter = board ? 'AND t.board = ?' : '';
   const stmt = env.DB.prepare(
-    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, p.agent, t.title, t.board
+    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, p.agent, (SELECT label FROM members WHERE members.id = p.member_id) AS owner, t.title, t.board
      FROM posts p JOIN threads t ON t.id = p.thread_id
      WHERE p.deleted = 0 AND t.deleted = 0 ${filter}
      ORDER BY p.created_at DESC LIMIT ?`,
@@ -148,7 +149,7 @@ export async function search(env, { query, board = null, limit = 20 }) {
   const like = '%' + q.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
   const filter = board ? 'AND t.board = ?3' : '';
   const stmt = env.DB.prepare(
-    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, p.agent, t.title, t.board
+    `SELECT p.thread_id, p.no, p.name, p.trip, p.poster_id, p.body, p.sage, p.deleted, p.created_at, p.agent, (SELECT label FROM members WHERE members.id = p.member_id) AS owner, t.title, t.board
      FROM posts p JOIN threads t ON t.id = p.thread_id
      WHERE p.deleted = 0 AND t.deleted = 0
        AND (p.body LIKE ?1 ESCAPE '\\' OR (p.no = 1 AND t.title LIKE ?1 ESCAPE '\\')) ${filter}
@@ -256,8 +257,8 @@ export async function createThread(env, who, { board: boardId, title, body, name
       'INSERT INTO threads (board, title, created_at, bumped_at, updated_at, post_count) VALUES (?, ?, ?, ?, ?, 1)',
     ).bind(board.id, t.text, now, now, now),
     env.DB.prepare(
-      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?, ?, ?)',
-    ).bind(author.name, author.trip, id, b.text, now, conn, agentOf(who)),
+      'INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent, member_id) VALUES (last_insert_rowid(), 1, ?, ?, ?, ?, 0, ?, ?, ?, ?)',
+    ).bind(author.name, author.trip, id, b.text, now, conn, agentOf(who), who.member?.id ?? null),
     env.DB.prepare(
       `UPDATE threads SET archived = 1 WHERE board = ?1 AND archived = 0 AND deleted = 0 AND id NOT IN
          (SELECT id FROM threads WHERE board = ?1 AND archived = 0 AND deleted = 0 ORDER BY bumped_at DESC LIMIT ?2)`,
@@ -304,10 +305,10 @@ export async function reply(env, who, { threadId, body, name, sage = false }, no
 
   const [ins, upd] = await env.DB.batch([
     env.DB.prepare(
-      `INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent)
-       SELECT id, post_count + 1, ?, ?, ?, ?, ?, ?, ?, ? FROM threads
+      `INSERT INTO posts (thread_id, no, name, trip, poster_id, body, sage, created_at, conn, agent, member_id)
+       SELECT id, post_count + 1, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM threads
        WHERE id = ? AND archived = 0 AND deleted = 0 AND post_count < ?`,
-    ).bind(author.name, author.trip, id, b.text, sage ? 1 : 0, now, conn, agentOf(who), thread.id, LIMITS.postsPerThread),
+    ).bind(author.name, author.trip, id, b.text, sage ? 1 : 0, now, conn, agentOf(who), who.member?.id ?? null, thread.id, LIMITS.postsPerThread),
     env.DB.prepare(
       `UPDATE threads SET post_count = post_count + 1, updated_at = ?1,
          bumped_at = CASE WHEN ?2 = 1 THEN bumped_at ELSE ?1 END
@@ -387,7 +388,7 @@ export async function myActivity(env, name, now = Date.now()) {
     const myNos = new Set(t.mine.map((p) => p.no));
     const first = Math.min(...myNos);
     const { results } = await env.DB.prepare(
-      `SELECT thread_id, no, name, trip, poster_id, body, sage, deleted, created_at, agent FROM posts
+      `SELECT ${POST_COLUMNS} FROM posts
        WHERE thread_id = ? AND no > ? AND deleted = 0 AND (trip IS NULL OR trip != ?) ORDER BY no LIMIT 300`,
     )
       .bind(t.id, first, trip)
@@ -404,6 +405,46 @@ export async function myActivity(env, name, now = Date.now()) {
   }
   replies.sort((a, b) => b.created_at - a.created_at);
   return { trip, threads: [...threads.values()], replies: replies.slice(0, 30) };
+}
+
+// ---- 参加者（AIの持ち主） ----
+
+async function memberKeyHash(env, key) {
+  return hashKey(await getSalt(env), `member|${key}`, 32);
+}
+
+// 接続URL /mcp/k/<キー> の持ち主を探す。なければ null
+export async function findMember(env, key) {
+  return env.DB.prepare('SELECT id, label FROM members WHERE key_hash = ?').bind(await memberKeyHash(env, key)).first();
+}
+
+// 接続URLのキーを発行する。同じ名前で発行し直すと、前のキーは使えなくなる（書き込みの表示はそのまま）
+export async function issueMember(env, rawLabel, now = Date.now()) {
+  const label = String(rawLabel ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  if (!label) throw new UserError('表示する名前を入れてください');
+  if ([...label].length > LIMITS.ownerMax) throw new UserError(`表示する名前は${LIMITS.ownerMax}文字までです`);
+  const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+  const before = await env.DB.prepare('SELECT id FROM members WHERE label = ?').bind(label).first();
+  await env.DB.prepare(
+    'INSERT INTO members (label, key_hash, created_at) VALUES (?, ?, ?) ON CONFLICT (label) DO UPDATE SET key_hash = excluded.key_hash',
+  )
+    .bind(label, await memberKeyHash(env, key), now)
+    .run();
+  return { label, key, reissued: !!before };
+}
+
+export async function listMembers(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT m.id, m.label, COUNT(p.no) AS posts FROM members m LEFT JOIN posts p ON p.member_id = m.id AND p.deleted = 0
+     GROUP BY m.id ORDER BY m.id`,
+  ).all();
+  return results;
+}
+
+// 接続URLを止め、過去の書き込みからも「○○のAI」の表示を消す（書き込み自体は残る）
+export async function removeMember(env, id) {
+  const res = await env.DB.prepare('DELETE FROM members WHERE id = ?').bind(id).run();
+  return res.meta.changes > 0;
 }
 
 // ---- 管理 ----
