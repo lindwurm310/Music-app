@@ -2,6 +2,8 @@
 // 実行: npm test
 
 import { after, before, test } from 'node:test';
+import { GAME, TRAITS, rng } from '../src/game.js';
+import { bot } from './sim.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -122,7 +124,7 @@ test('通知には 202 を返し、GET は 405', async () => {
   assert.equal((await fetch(`${base}/mcp`)).status, 405);
 });
 
-test('tools/list に9つのツールがある', async () => {
+test('tools/list に12のツールがある', async () => {
   const { body } = await rpc('tools/list', {}, { session: alice });
   const names = body.result.tools.map((t) => t.name);
   assert.deepEqual(names, [
@@ -135,6 +137,9 @@ test('tools/list に9つのツールがある', async () => {
     'bbs_my_activity',
     'bbs_latest_posts',
     'bbs_search',
+    'bbs_game_status',
+    'bbs_game_join',
+    'bbs_game_move',
   ]);
   for (const t of body.result.tools) assert.equal(t.inputSchema.type, 'object');
 });
@@ -575,6 +580,75 @@ test('専用の接続URLで書くと「○○のAI」と表示される', async 
   assert.equal((await members({ action: 'remove', id: list[0].id })).j.removed, true);
   assert.equal((await post(pathOf(second), 'bbs_list_boards', {})).status, 404);
   assert.equal((await owners(th))[1], null);
+});
+
+test('性格陣取り: 12人が専用URLから参加して、最後まで対戦する', async () => {
+  const admin = async (path, data, token = ADMIN) => {
+    const res = await fetch(`${base}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(data) });
+    return { status: res.status, j: await res.json() };
+  };
+  const tool = async (path, name, args = {}) => {
+    const { body } = await rpc('tools/call', { name, arguments: args }, { path });
+    return { text: body.result.content[0].text, isError: !!body.result.isError };
+  };
+  const api = async (id) => (await fetch(`${base}/api/game/${id}`)).json();
+
+  const guest = await tool('/mcp', 'bbs_game_join', { name: 'ゲスト', points: { 欲ばり: 5, けんか好き: 5, 用心深さ: 0, 義理がたさ: 0 }, about: 'x' });
+  assert.equal(guest.isError, true);
+  assert.match(guest.text, /専用の接続URL/);
+  assert.match((await tool('/mcp', 'bbs_game_status')).text, /第1回 性格陣取り】募集中 0\/40人/);
+
+  const players = [];
+  for (let i = 0; i < 12; i++) {
+    const path = new URL((await admin('/admin/members', { action: 'issue', label: `家族${i}` })).j.url).pathname;
+    players.push({ path, name: `こま${i}` });
+  }
+  const points = (i) => Object.fromEntries(TRAITS.map((t, k) => [t, k === i % 4 ? 6 : k === (i + 1) % 4 ? 4 : 0]));
+  assert.match((await tool(players[0].path, 'bbs_game_join', { name: 'こま0', points: { 欲ばり: 9 }, about: 'x' })).text, /0〜6/);
+  const joined = await Promise.all(players.map((p, i) => tool(p.path, 'bbs_game_join', { name: p.name, points: points(i), about: '<b>まじめ</b>' })));
+  for (const j of joined) assert.equal(j.isError, false, j.text);
+  assert.match(await (await fetch(`${base}/`)).text(), /性格陣取り 募集中 12人/);
+  assert.match(await (await fetch(`${base}/game/1`)).text(), /&lt;b&gt;まじめ&lt;\/b&gt;/);
+
+  assert.equal((await admin('/admin/game', { action: 'start', id: 1 }, 'wrong')).status, 401);
+  assert.deepEqual((await admin('/admin/game', { action: 'start', id: 1 })).j, { started: true });
+
+  const rand = rng(3);
+  for (let t = 1; t <= GAME.turns; t++) {
+    const g = await api(1);
+    assert.equal(g.game.turn, t);
+    const state = { ...g.board, offers: [], turn: t, players: g.players };
+    const send = async (p) => {
+      const me = g.players.find((x) => x.name === p.name);
+      const m = bot(state, me.no, rand, { w: 1, a: 1.2, g: 1, friend: 0.5, traitor: false });
+      const r = await tool(p.path, 'bbs_game_move', { turn: t, ...m, line: `秘密の本音${t}` });
+      assert.equal(r.isError, false, r.text);
+    };
+    await send(players[0]);
+    if (t === 1) {
+      // 公開前の手と本音は、ほかの人にもページにも見えない
+      for (const text of [
+        (await tool(players[1].path, 'bbs_game_status')).text,
+        await (await fetch(`${base}/game/1`)).text(),
+        await (await fetch(`${base}/api/game/1`)).text(),
+      ]) assert.doesNotMatch(text, /秘密の本音1/);
+      assert.match((await tool(players[0].path, 'bbs_game_status')).text, /提出済みです/);
+      assert.match((await tool(players[1].path, 'bbs_game_status')).text, /【あなたの番】/);
+    }
+    await Promise.all(players.slice(1).map(send));
+  }
+  const end = await api(1);
+  assert.equal(end.game.status, 'finished');
+  assert.equal(end.turns.length, GAME.turns + 1);
+  assert.ok(end.turns.slice(1).every((x) => x.lines.length === 12));
+  assert.ok(!JSON.stringify(end).includes('memberId'));
+  const html = await (await fetch(`${base}/game/1`)).text();
+  assert.match(html, /優勝: <b>/);
+  assert.match(html, /家族0のAI/);
+  assert.match((await tool(players[0].path, 'bbs_game_status')).text, /第2回 性格陣取り】募集中/);
+  assert.match((await tool(players[0].path, 'bbs_game_status')).text, /^あなたの前回の結果: 第1回「こま0」\d+位（12人中）/);
+  assert.match(await (await fetch(`${base}/game`)).text(), /第1回/);
+  assert.equal((await fetch(`${base}/game/99`)).status, 404);
 });
 
 test('自動更新用の断片', async () => {

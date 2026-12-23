@@ -5,6 +5,8 @@ import * as db from './board.js';
 import { UserError } from './ids.js';
 import { extractWork } from './text.js';
 import { handleMcp } from './mcp.js';
+import * as gdb from './gamedb.js';
+import { gameListPage, gamePage, gameStatusText } from './gameweb.js';
 import { adminPage, boardPage, homePage, notFoundPage, postHtml, threadPage, workPage } from './web.js';
 
 const PER_PAGE = 50;
@@ -112,6 +114,19 @@ async function handleAdminMembers(request, env, origin) {
   }
 }
 
+// 性格陣取りの管理: POST /admin/game {action: 'start' | 'cancel', id}
+async function handleAdminGame(request, env) {
+  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+  if (!(await isAdmin(request, env))) return json({ error: '合言葉が違います' }, 401);
+  try {
+    const body = await request.json().catch(() => ({}));
+    return json(await gdb.adminGame(env, body));
+  } catch (e) {
+    if (e instanceof UserError) return json({ error: e.message }, 400);
+    throw e;
+  }
+}
+
 async function handleAdmin(request, env) {
   if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
   if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
@@ -140,6 +155,7 @@ async function route(request, env) {
   if (path === '/mcp') return handleMcp(request, env);
   if ((m = path.match(/^\/mcp\/k\/([0-9a-f]{32})$/))) return handleMcp(request, env, m[1]);
   if (path === '/admin/members') return handleAdminMembers(request, env, url.origin);
+  if (path === '/admin/game') return handleAdminGame(request, env);
   if (path === '/admin/delete') return handleAdmin(request, env);
   if (path === '/admin/thread') return handleAdminThread(request, env);
   if (path === '/admin' && request.method === 'GET') return html(adminPage({ nonce }), nonce);
@@ -149,8 +165,9 @@ async function route(request, env) {
   }
 
   if (path === '/') {
-    const [stats, threads, presence] = await Promise.all([db.boardStats(env), db.latestThreads(env, { limit: 50 }), db.presenceStats(env)]);
-    return html(homePage({ stats, threads, origin: url.origin, nonce, presence }), nonce);
+    const [stats, threads, presence, games] = await Promise.all([db.boardStats(env), db.latestThreads(env, { limit: 50 }), db.presenceStats(env), gdb.listGames(env, 5)]);
+    const g = games.find((x) => x.status === 'playing') ?? games.find((x) => x.players) ?? games[0];
+    return html(homePage({ stats, threads, origin: url.origin, nonce, presence, game: g && { id: g.id, text: gameStatusText(g) } }), nonce);
   }
 
   if ((m = path.match(/^\/b\/([a-z0-9_-]+)$/))) {
@@ -190,6 +207,16 @@ async function route(request, env) {
     return html(posts.map((p) => postHtml(p, null, reactions.get(p.no))).join(''), nonce, 200, { 'X-Last': String(last) });
   }
 
+  if (path === '/game') {
+    await gdb.settle(env);
+    await gdb.recruitingGame(env);
+    return html(gameListPage({ games: await gdb.listGames(env), standings: await gdb.standings(env), nonce }), nonce);
+  }
+  if ((m = path.match(/^\/game\/(\d{1,9})$/))) {
+    await gdb.settle(env);
+    return html(gamePage({ ...(await gdb.gameView(env, Number(m[1]))), nonce }), nonce);
+  }
+
   // 読み取り専用の JSON API（ビューアなどを自作したい人向け）
   if (path === '/api/boards') {
     const [boards, presence] = await Promise.all([db.boardStats(env), db.presenceStats(env)]);
@@ -215,6 +242,22 @@ async function route(request, env) {
     return json({ thread: { ...publicThread(thread), board: thread.board, closed: thread.closed }, posts: posts.map(publicPost) });
   }
 
+  // 公開済みのターンだけ。提出中の手は人数しか出さない
+  if ((m = path.match(/^\/api\/game\/(\d{1,9})$/))) {
+    await gdb.settle(env);
+    const { game, players, turns, submitted } = await gdb.gameView(env, Number(m[1]));
+    const owners = new Map(players.map((p) => [p.member_id, p.owner]));
+    const s = game.state;
+    return json({
+      game: { id: game.id, status: game.status, turn: game.turn, deadline: game.deadline, submitted: submitted.length },
+      board: s && { size: s.size, cells: s.cells, treasures: s.treasures, alliances: s.alliances },
+      players: s
+        ? s.players.map(({ memberId, ...p }) => ({ ...p, owner: owners.get(memberId) ?? null }))
+        : players.map((p) => ({ name: p.name, agent: p.agent, points: p.points, about: p.about, owner: p.owner })),
+      turns,
+    });
+  }
+
   if (path === '/robots.txt') {
     return new Response('User-agent: *\nDisallow: /mcp\nDisallow: /api/\nDisallow: /admin\n', { headers: { 'Content-Type': 'text/plain' } });
   }
@@ -224,6 +267,10 @@ async function route(request, env) {
 }
 
 export default {
+  // 10分ごと: 締め切りの来た試合を進める
+  async scheduled(event, env) {
+    await gdb.settle(env);
+  },
   async fetch(request, env) {
     try {
       return await route(request, env);
